@@ -1,0 +1,146 @@
+"""Persistence for the agent orchestration tier (sessions, messages, runs, steps, tools, actions)."""
+
+from __future__ import annotations
+
+import uuid
+from collections.abc import Sequence
+from datetime import datetime, timedelta
+
+import sqlalchemy as sa
+
+from app.domain import enums as E
+from app.models import (
+    AgentMessage,
+    AgentPendingAction,
+    AgentRun,
+    AgentRunStep,
+    AgentSession,
+    AgentToolInvocation,
+)
+from app.repositories.base import Repository, paginate
+
+
+class AgentRepository(Repository):
+    # ---- sessions -----------------------------------------------------------------------
+    async def get_session(self, session_id: str) -> AgentSession | None:
+        return await self.session.get(AgentSession, session_id, populate_existing=True)
+
+    async def create_session(self, session_id: str, customer_id: int) -> AgentSession:
+        obj = AgentSession(session_id=session_id, customer_id=customer_id)
+        self.session.add(obj)
+        await self.session.flush()
+        return obj
+
+    async def acquire_run_slot(self, session_id: str, run_id: uuid.UUID, now: datetime, stale_after_s: int) -> bool:
+        """Atomically claim the session for one run (single-flight across replicas)."""
+        stale = now - timedelta(seconds=stale_after_s)
+        result = await self.session.execute(
+            sa.update(AgentSession)
+            .where(AgentSession.session_id == session_id,
+                   sa.or_(AgentSession.active_run_id.is_(None), AgentSession.active_run_started_at < stale))
+            .values(active_run_id=run_id, active_run_started_at=now, last_activity_at=now,
+                    run_count=AgentSession.run_count + 1))
+        return (result.rowcount or 0) == 1
+
+    async def release_run_slot(self, session_id: str, run_id: uuid.UUID, *, intent: str | None,
+                               messages_added: int, now: datetime) -> None:
+        values: dict = {"active_run_id": None, "active_run_started_at": None, "last_activity_at": now,
+                        "message_count": AgentSession.message_count + messages_added}
+        if intent:
+            values["last_intent"] = intent
+        await self.session.execute(
+            sa.update(AgentSession)
+            .where(AgentSession.session_id == session_id, AgentSession.active_run_id == run_id)
+            .values(**values))
+
+    # ---- messages -----------------------------------------------------------------------
+    async def add_message(self, session_id: str, run_id: uuid.UUID | None, role: E.ChatRole, content: str,
+                          metadata: dict | None = None) -> AgentMessage:
+        msg = AgentMessage(session_id=session_id, run_id=run_id, role=role, content=content,
+                           metadata_=metadata or {})
+        self.session.add(msg)
+        await self.session.flush()
+        return msg
+
+    async def recent_messages(self, session_id: str, limit: int) -> list[AgentMessage]:
+        stmt = (sa.select(AgentMessage).where(AgentMessage.session_id == session_id)
+                .order_by(AgentMessage.created_at.desc()).limit(limit))
+        return list(reversed((await self.session.scalars(stmt)).all()))
+
+    async def list_messages(self, session_id: str, page: int, page_size: int) -> tuple[Sequence[sa.Row], int]:
+        stmt = (sa.select(AgentMessage).where(AgentMessage.session_id == session_id)
+                .order_by(AgentMessage.created_at, AgentMessage.message_id))
+        return await paginate(self.session, stmt, page, page_size)
+
+    async def get_message(self, message_id: uuid.UUID | None) -> AgentMessage | None:
+        return None if message_id is None else await self.session.get(AgentMessage, message_id)
+
+    # ---- runs ----------------------------------------------------------------------------
+    async def create_run(self, run: AgentRun) -> AgentRun:
+        self.session.add(run)
+        await self.session.flush()
+        return run
+
+    async def get_run(self, run_id: uuid.UUID) -> AgentRun | None:
+        return await self.session.get(AgentRun, run_id, populate_existing=True)
+
+    async def runs_for_session(self, session_id: str, limit: int = 50) -> Sequence[AgentRun]:
+        stmt = (sa.select(AgentRun).where(AgentRun.session_id == session_id)
+                .order_by(AgentRun.started_at).limit(limit))
+        return (await self.session.scalars(stmt)).all()
+
+    async def update_run(self, run_id: uuid.UUID, **values) -> None:
+        await self.session.execute(sa.update(AgentRun).where(AgentRun.run_id == run_id).values(**values))
+
+    # ---- steps & tools -------------------------------------------------------------------
+    def add_step(self, step: AgentRunStep) -> None:
+        self.session.add(step)
+
+    def add_tool_invocation(self, inv: AgentToolInvocation) -> None:
+        self.session.add(inv)
+
+    async def steps(self, run_ids: Sequence[uuid.UUID]) -> Sequence[AgentRunStep]:
+        if not run_ids:
+            return []
+        stmt = (sa.select(AgentRunStep).where(AgentRunStep.run_id.in_(run_ids))
+                .order_by(AgentRunStep.run_id, AgentRunStep.seq))
+        return (await self.session.scalars(stmt)).all()
+
+    async def tools(self, run_ids: Sequence[uuid.UUID]) -> Sequence[AgentToolInvocation]:
+        if not run_ids:
+            return []
+        stmt = (sa.select(AgentToolInvocation).where(AgentToolInvocation.run_id.in_(run_ids))
+                .order_by(AgentToolInvocation.created_at))
+        return (await self.session.scalars(stmt)).all()
+
+    # ---- pending actions ------------------------------------------------------------------
+    def add_action(self, action: AgentPendingAction) -> None:
+        self.session.add(action)
+
+    async def get_action(self, action_id: uuid.UUID, *, for_update: bool = False) -> AgentPendingAction | None:
+        stmt = sa.select(AgentPendingAction).where(AgentPendingAction.action_id == action_id)
+        if for_update:
+            stmt = stmt.with_for_update()
+        return await self.session.scalar(stmt.execution_options(populate_existing=True))
+
+    async def pending_actions(self, session_id: str, now: datetime) -> Sequence[AgentPendingAction]:
+        stmt = (sa.select(AgentPendingAction)
+                .where(AgentPendingAction.session_id == session_id,
+                       AgentPendingAction.status == E.PendingActionStatus.PENDING,
+                       AgentPendingAction.expires_at > now)
+                .order_by(AgentPendingAction.created_at.desc()))
+        return (await self.session.scalars(stmt)).all()
+
+    async def list_actions(self, session_id: str) -> Sequence[AgentPendingAction]:
+        stmt = (sa.select(AgentPendingAction).where(AgentPendingAction.session_id == session_id)
+                .order_by(AgentPendingAction.created_at.desc()).limit(100))
+        return (await self.session.scalars(stmt)).all()
+
+    async def supersede_pending(self, session_id: str, now: datetime, except_id: uuid.UUID | None = None) -> None:
+        stmt = (sa.update(AgentPendingAction)
+                .where(AgentPendingAction.session_id == session_id,
+                       AgentPendingAction.status == E.PendingActionStatus.PENDING)
+                .values(status=E.PendingActionStatus.SUPERSEDED, decided_at=now))
+        if except_id is not None:
+            stmt = stmt.where(AgentPendingAction.action_id != except_id)
+        await self.session.execute(stmt)

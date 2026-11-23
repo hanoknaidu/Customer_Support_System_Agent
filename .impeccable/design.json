@@ -1,0 +1,216 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-11-21T03:15:42.522775+00:00",
+  "title": "Design System: Customer Support Chat",
+  "extensions": {
+    "colorMeta": {
+      "ink-blue": {
+        "role": "primary",
+        "displayName": "Ink Blue",
+        "canonical": "oklch(47% 0.165 263)",
+        "tonalRamp": [
+          "oklch(15% 0.083 263)",
+          "oklch(25% 0.124 263)",
+          "oklch(35% 0.149 263)",
+          "oklch(47% 0.165 263)",
+          "oklch(60% 0.14 263)",
+          "oklch(75% 0.099 263)",
+          "oklch(88% 0.058 263)",
+          "oklch(96% 0.025 263)"
+        ]
+      },
+      "cool-panel": {
+        "role": "neutral",
+        "displayName": "Cool Panel",
+        "canonical": "oklch(97.3% 0.006 255)",
+        "tonalRamp": [
+          "oklch(15% 0.006 255)",
+          "oklch(25% 0.009 255)",
+          "oklch(35% 0.011 255)",
+          "oklch(47% 0.012 255)",
+          "oklch(60% 0.01 255)",
+          "oklch(75% 0.007 255)",
+          "oklch(88% 0.004 255)",
+          "oklch(96% 0.002 255)"
+        ]
+      },
+      "ink": {
+        "role": "neutral",
+        "displayName": "Ink",
+        "canonical": "oklch(23% 0.022 262)",
+        "tonalRamp": [
+          "oklch(15% 0.011 262)",
+          "oklch(25% 0.017 262)",
+          "oklch(35% 0.02 262)",
+          "oklch(47% 0.022 262)",
+          "oklch(60% 0.019 262)",
+          "oklch(75% 0.013 262)",
+          "oklch(88% 0.008 262)",
+          "oklch(96% 0.003 262)"
+        ]
+      },
+      "alert-red": {
+        "role": "error",
+        "displayName": "Alert Red",
+        "canonical": "oklch(50% 0.18 27)",
+        "tonalRamp": [
+          "oklch(15% 0.09 27)",
+          "oklch(25% 0.135 27)",
+          "oklch(35% 0.162 27)",
+          "oklch(47% 0.18 27)",
+          "oklch(60% 0.153 27)",
+          "oklch(75% 0.108 27)",
+          "oklch(88% 0.063 27)",
+          "oklch(96% 0.027 27)"
+        ]
+      }
+    },
+    "typographyMeta": {
+      "headline": {
+        "displayName": "Headline",
+        "purpose": "Empty-state greeting only."
+      },
+      "body": {
+        "displayName": "Body",
+        "purpose": "All message text; assistant prose capped at 68ch."
+      },
+      "title": {
+        "displayName": "Title",
+        "purpose": "Sidebar rows, New chat, starter questions."
+      },
+      "label": {
+        "displayName": "Label",
+        "purpose": "Date groups, avatar, 'Policies used'."
+      },
+      "code": {
+        "displayName": "Code",
+        "purpose": "Policy IDs in citation chips only."
+      }
+    },
+    "shadows": [
+      {
+        "name": "prompt-lift",
+        "value": "0 1px 2px oklch(23% 0.02 262 / 0.04), 0 10px 28px -14px oklch(23% 0.04 262 / 0.22)",
+        "purpose": "The floating prompt bar; the only lifted object."
+      },
+      {
+        "name": "drawer",
+        "value": "8px 0 32px -12px oklch(23% 0.04 262 / 0.28)",
+        "purpose": "Mobile sidebar drawer over the scrim."
+      }
+    ],
+    "motion": [
+      {
+        "name": "ease-out",
+        "value": "cubic-bezier(0.16, 1, 0.3, 1)",
+        "purpose": "Reply fade-in (180ms), sidebar slide (220ms), send press."
+      },
+      {
+        "name": "state",
+        "value": "150ms",
+        "purpose": "Hover and color transitions."
+      },
+      {
+        "name": "sweep",
+        "value": "1.4s linear infinite",
+        "purpose": "Pending-reply skeleton sweep; disabled under reduced motion."
+      }
+    ],
+    "breakpoints": [
+      {
+        "name": "narrow",
+        "value": "767px"
+      }
+    ]
+  },
+  "components": [
+    {
+      "name": "Send Button",
+      "kind": "button",
+      "refersTo": "button-send",
+      "description": "Primary action in the prompt bar.",
+      "html": "<button class=\"ds-send\" aria-label=\"Send\"><svg width=\"20\" height=\"20\" viewBox=\"0 0 20 20\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.75\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M10 15.5v-11M5.5 9 10 4.5 14.5 9\"/></svg></button>",
+      "css": ".ds-send{display:grid;place-items:center;width:36px;height:36px;border:0;border-radius:50%;background:oklch(47% 0.165 263);color:#fff;cursor:pointer;transition:background-color 150ms,transform 150ms cubic-bezier(0.16,1,0.3,1)}.ds-send:hover{background:oklch(41% 0.16 263)}.ds-send:active{transform:scale(.94)}.ds-send:focus-visible{outline:2px solid oklch(47% 0.165 263);outline-offset:2px}"
+    },
+    {
+      "name": "Text Button",
+      "kind": "button",
+      "refersTo": "button-text",
+      "description": "Secondary actions: Try again, Regenerate, Cancel.",
+      "html": "<button class=\"ds-text-btn\">Try again</button>",
+      "css": ".ds-text-btn{padding:4px 10px;border:1px solid oklch(84% 0.014 255);border-radius:999px;background:#fff;font:500 0.875rem/1.5 system-ui,sans-serif;color:oklch(23% 0.022 262);cursor:pointer;transition:background-color 150ms}.ds-text-btn:hover{background:oklch(93.6% 0.011 255)}.ds-text-btn:focus-visible{outline:2px solid oklch(47% 0.165 263);outline-offset:2px}"
+    },
+    {
+      "name": "Prompt Bar",
+      "kind": "input",
+      "refersTo": "input-prompt",
+      "description": "Text-only composer; Enter sends.",
+      "html": "<div class=\"ds-prompt\"><textarea rows=\"1\" placeholder=\"Ask about an order, return or refund\"></textarea><span class=\"ds-prompt-send\"></span></div>",
+      "css": ".ds-prompt{display:flex;align-items:flex-end;gap:12px;padding:10px 10px 10px 20px;border:1px solid oklch(84% 0.014 255);border-radius:26px;background:#fff;box-shadow:0 1px 2px oklch(23% 0.02 262 / .04),0 10px 28px -14px oklch(23% 0.04 262 / .22)}.ds-prompt:focus-within{border-color:oklch(70% 0.06 263)}.ds-prompt textarea{flex:1;min-height:36px;padding:6px 0;border:0;outline:none;resize:none;font:1rem/1.5 system-ui,sans-serif;caret-color:oklch(47% 0.165 263)}.ds-prompt textarea::placeholder{color:oklch(50% 0.02 262)}.ds-prompt-send{width:36px;height:36px;border-radius:50%;background:oklch(93.6% 0.011 255)}"
+    },
+    {
+      "name": "Policy Citation Chip",
+      "kind": "chip",
+      "refersTo": "chip-policy",
+      "description": "Signature: the KB policy an answer relied on.",
+      "html": "<span class=\"ds-chip\"><span class=\"ds-chip-id\">REF-001</span>Refund eligibility: 30 days from delivery</span>",
+      "css": ".ds-chip{display:inline-flex;align-items:baseline;gap:6px;padding:2px 10px 3px;border:1px solid oklch(91% 0.011 255);border-radius:12px;font:0.75rem/1.5 system-ui,sans-serif;color:oklch(42% 0.022 262)}.ds-chip-id{font:500 0.6875rem ui-monospace,Menlo,monospace;font-variant-numeric:tabular-nums;color:oklch(47% 0.165 263)}"
+    },
+    {
+      "name": "Customer Message",
+      "kind": "custom",
+      "refersTo": "message-human",
+      "description": "Right-aligned customer bubble.",
+      "html": "<div class=\"ds-bubble\">I want to return my dress</div>",
+      "css": ".ds-bubble{display:inline-block;max-width:80%;padding:10px 16px;border-radius:18px;background:oklch(95.4% 0.009 255);font:1rem/1.6 system-ui,sans-serif;color:oklch(23% 0.022 262);white-space:pre-wrap}"
+    },
+    {
+      "name": "History Row",
+      "kind": "nav",
+      "refersTo": "nav-item-active",
+      "description": "Sidebar conversation row; active state shown.",
+      "html": "<div class=\"ds-nav\"><button class=\"ds-nav-row\" aria-current=\"page\">I want to return my dress</button><button class=\"ds-nav-row\">Where is my refund for ORD-100007</button></div>",
+      "css": ".ds-nav{display:grid;gap:2px;width:248px;padding:10px;background:oklch(97.3% 0.006 255)}.ds-nav-row{padding:7px 10px;border:0;border-radius:8px;background:transparent;font:0.875rem/1.45 system-ui,sans-serif;text-align:left;color:oklch(23% 0.022 262);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;cursor:pointer}.ds-nav-row:hover,.ds-nav-row[aria-current]{background:oklch(93.6% 0.011 255)}.ds-nav-row[aria-current]{font-weight:500}.ds-nav-row:focus-visible{outline:2px solid oklch(47% 0.165 263);outline-offset:-2px}"
+    }
+  ],
+  "narrative": {
+    "northStar": "The Quiet Help Desk",
+    "overview": "The interface is a familiar chat app that gets out of the shopper's way. The conversation fills the screen in one centered column, history sits in a cool, recessed sidebar, and the prompt bar floats at the bottom as the only lifted object. Nothing decorates. Every visual decision either helps someone read an answer or tells them what state the conversation is in.\n\nDensity is comfortable, not sparse: 16px body text at 1.6 line height, generous gaps between turns, and tight grouping within a turn. The single ink-blue accent is rare on purpose, so the send action and the policy citations under each answer read instantly.",
+    "keyCharacteristics": [
+      "One centered conversation column (46rem) with a 268px sidebar on a cooler neutral",
+      "Customer messages in soft bubbles on the right, assistant answers as plain prose on the left",
+      "Policy-citation chips under each answer, the system's one signature",
+      "System sans in one family; monospace only for policy IDs",
+      "Flat surfaces with hairline borders; the prompt bar is the only shadowed element"
+    ],
+    "rules": [
+      {
+        "name": "The Rare Accent Rule",
+        "body": "Ink blue marks only what you can act on (send, focus) or verify (policy IDs). Avatars, headings and selected rows stay neutral.",
+        "section": "colors"
+      },
+      {
+        "name": "The One Family Rule",
+        "body": "No display face. Hierarchy comes from weight and the fixed rem scale (about 1.15 ratio), never from a second family.",
+        "section": "typography"
+      },
+      {
+        "name": "The One Floating Object Rule",
+        "body": "Only the prompt bar (and the mobile drawer while open) is lifted. Messages, chips and cards never cast shadows.",
+        "section": "elevation"
+      }
+    ],
+    "dos": [
+      "Do keep every new surface in the single centered 46rem column, with the sidebar on Cool Panel.",
+      "Do show which policies an answer used as citation chips, with the ID in mono Ink Blue.",
+      "Do use skeleton lines for pending content and inline notices with a retry for failures.",
+      "Do confirm destructive actions inline, next to the thing being destroyed."
+    ],
+    "donts": [
+      "Don't use Ink Blue on decoration, avatars, headings or selected rows (The Rare Accent Rule).",
+      "Don't add shadows to messages, chips or containers (The One Floating Object Rule).",
+      "Don't introduce a display or brand typeface. Monospace stays limited to policy IDs.",
+      "Don't add an attachment or upload affordance to the prompt bar. File upload is out of scope."
+    ]
+  }
+}
