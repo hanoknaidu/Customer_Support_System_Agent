@@ -45,7 +45,7 @@ function scripted(questions: string[], startedAt: number): Conversation {
   return conversation;
 }
 
-/** Mock history shown the first time the app loads (nothing in localStorage yet). */
+/** Mock history for the backend-free demo (VITE_USE_MOCK=true). */
 export function seedState(now = Date.now()): ChatState {
   return {
     conversations: [
@@ -53,5 +53,6 @@ export function seedState(now = Date.now()): ChatState {
       scripted(["What happens if my package arrives late?", "Can I change my delivery address?"], now - 4 * DAY),
     ],
     activeConversationId: null,
+    listStatus: "ready",
   };
 }

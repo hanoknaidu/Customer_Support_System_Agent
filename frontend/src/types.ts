@@ -48,9 +48,13 @@ export interface Conversation {
   createdAt: string;
   updatedAt: string;
   turns: Turn[];
+  /** Only the sidebar summary is known; the turns are fetched when the conversation is opened. */
+  needsTurns?: boolean;
+  /** Fetching the turns failed; shown with a retry action. */
+  loadError?: string;
 }
 
-/** The signed-in customer. Phase 1 uses a hard-coded mock (see api/mockData.ts). */
+/** The signed-in customer (GET /auth/me), or MOCK_CUSTOMER in mock mode. */
 export interface Customer {
   customerId: string;
   name: string;

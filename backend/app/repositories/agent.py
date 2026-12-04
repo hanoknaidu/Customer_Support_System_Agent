@@ -7,6 +7,7 @@ from collections.abc import Sequence
 from datetime import datetime, timedelta
 
 import sqlalchemy as sa
+from sqlalchemy.dialects.postgresql import distinct_on
 
 from app.domain import enums as E
 from app.models import (
@@ -30,6 +31,29 @@ class AgentRepository(Repository):
         self.session.add(obj)
         await self.session.flush()
         return obj
+
+    async def list_sessions(self, customer_id: int, status: E.SessionStatus, page: int,
+                            page_size: int) -> tuple[Sequence[sa.Row], int]:
+        """A customer's sessions, most recently active first (the sidebar order)."""
+        stmt = (sa.select(AgentSession)
+                .where(AgentSession.customer_id == customer_id, AgentSession.status == status)
+                .order_by(AgentSession.last_activity_at.desc(), AgentSession.session_id))
+        return await paginate(self.session, stmt, page, page_size)
+
+    async def first_user_messages(self, session_ids: Sequence[str]) -> dict[str, str]:
+        """The opening question of each session (titles are derived from it, not stored)."""
+        if not session_ids:
+            return {}
+        stmt = (sa.select(AgentMessage.session_id, AgentMessage.content)
+                .where(AgentMessage.session_id.in_(session_ids), AgentMessage.role == E.ChatRole.USER)
+                .order_by(AgentMessage.session_id, AgentMessage.created_at, AgentMessage.message_id)
+                .ext(distinct_on(AgentMessage.session_id)))
+        return {sid: content for sid, content in (await self.session.execute(stmt)).all()}
+
+    async def close_session(self, session_id: str, now: datetime) -> None:
+        await self.session.execute(
+            sa.update(AgentSession).where(AgentSession.session_id == session_id)
+            .values(status=E.SessionStatus.CLOSED, last_activity_at=now))
 
     async def acquire_run_slot(self, session_id: str, run_id: uuid.UUID, now: datetime, stale_after_s: int) -> bool:
         """Atomically claim the session for one run (single-flight across replicas)."""

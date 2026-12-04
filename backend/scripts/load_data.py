@@ -82,7 +82,8 @@ async def load(engine: AsyncEngine, sqlite_path: Path, *, shift_dates: bool, tru
             say("customers already present - skipping load (--if-empty)")
             return {}
         if truncate:
-            names = ", ".join(t.name for t in Base.metadata.sorted_tables)
+            # kb_chunks is the retrieval index, not commerce data: the ingestion job owns it.
+            names = ", ".join(t.name for t in Base.metadata.sorted_tables if t.name != "kb_chunks")
             await conn.execute(sa.text(f"TRUNCATE {names} RESTART IDENTITY CASCADE"))
 
     shift_days = 0

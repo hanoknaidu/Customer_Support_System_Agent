@@ -15,9 +15,12 @@ class ChatRequest(ApiModel):
     customer_id: CustomerRef = Field(description="Must match the authenticated customer (or 'me')")
     session_id: SessionId | None = Field(default=None, description="Omit to start a new session")
     message: str = Field(min_length=1, max_length=4000)
+    model: str | None = Field(default=None, pattern=r"^[A-Za-z0-9._-]{2,64}$",
+                              description="Catalog model id from GET /agent/models. Omit for the default model.")
 
     model_config = {"json_schema_extra": {"examples": [
-        {"customer_id": "CUST1001", "session_id": "SESSION1001", "message": "Where is my latest order?"}]}}
+        {"customer_id": "CUST1001", "session_id": "SESSION1001", "message": "Where is my latest order?",
+         "model": "claude-sonnet-5-5"}]}}
 
 
 class IntentOut(ApiModel):
@@ -60,6 +63,7 @@ class UsageOut(ApiModel):
     output_tokens: int = 0
     cache_read_tokens: int = 0
     cache_write_tokens: int = 0
+    cost_usd: float | None = Field(default=None, description="Estimated from catalog list prices")
 
 
 class ChatResponse(ApiModel):
@@ -73,6 +77,10 @@ class ChatResponse(ApiModel):
     tools_used: list[ToolUseSummary] = []
     citations: list[Citation] = []
     usage: UsageOut = UsageOut()
+    model: str | None = Field(default=None, description="The model that ran (null for confirm/decline)")
+    iterations: int = Field(default=0, description="Model calls in the ReAct loop (max AGENT_MAX_ITERATIONS)")
+    stop_reason: str | None = Field(default=None, description="completed | max_iterations | timeout | "
+                                    "model_unavailable | refused | invalid_response")
     latency_ms: int
 
 
@@ -80,11 +88,56 @@ class ActionDecisionIn(ApiModel):
     note: str | None = Field(default=None, max_length=300)
 
 
+# ------------------------------------------------------------------------------ conversations
+
+
+class ConversationCreate(ApiModel):
+    session_id: SessionId | None = Field(
+        default=None, description="Client-generated conversation id (e.g. a UUID). Omit to have one assigned. "
+                                  "Re-sending the id of an open conversation you own returns it unchanged.")
+
+
+class ConversationOut(ApiModel):
+    """One sidebar entry. ``session_id`` is the conversation id."""
+
+    session_id: str
+    title: str = Field(description="Derived from the first question; 'New conversation' until there is one")
+    status: Literal["active", "closed"]
+    message_count: int
+    busy: bool = Field(description="A reply is being generated right now")
+    created_at: datetime
+    last_activity_at: datetime
+
+
+class StreamAccepted(ApiModel):
+    """``event: accepted``: the turn passed validation and the agent run is starting."""
+
+    session_id: str | None = Field(description="null when the server will assign a new conversation id")
+    model: str | None
+
+
+class StreamMessage(ChatResponse):
+    """``event: message``: the assistant's reply, with the stored ids of both messages of the turn."""
+
+    message_id: uuid.UUID | None = Field(description="Stored id of the assistant message")
+    user_message_id: uuid.UUID | None = Field(description="Stored id of the customer's message")
+
+
+class StreamError(ApiModel):
+    """``event: error``: the turn failed after the stream opened. Same code/message as the JSON envelope."""
+
+    status: int
+    code: str
+    message: str
+    request_id: str | None = None
+
+
 # ------------------------------------------------------------------------------ observability
 
 
 class SessionOut(ApiModel):
     session_id: str
+    title: str = Field(description="Derived from the first question")
     customer_id: str
     status: str
     channel: str
@@ -104,6 +157,7 @@ class MessageOut(ApiModel):
     content: str
     created_at: datetime
     metadata: dict[str, Any] = {}
+    citations: list[Citation] = Field(default=[], description="Assistant only: KB policies the reply relied on")
 
 
 class RunOut(ApiModel):
@@ -114,6 +168,9 @@ class RunOut(ApiModel):
     intent: str | None
     intent_confidence: float | None
     model: str | None
+    provider: str | None = None
+    iterations: int = 0
+    stop_reason: str | None = None
     llm_calls: int
     tool_calls: int
     usage: UsageOut
@@ -182,10 +239,18 @@ class SessionTraceOut(ApiModel):
     runs: list[RunTraceOut]
 
 
+class ModelOut(ApiModel):
+    id: str
+    label: str
+    provider: str
+    context_window: int
+    default: bool
+
+
 class ToolCatalogEntry(ApiModel):
     name: str
     description: str
-    kind: Literal["read", "write_low_risk", "proposal"]
+    kind: Literal["read", "retrieval", "write_low_risk", "proposal"]
     http: str
     requires_confirmation: bool
     input_schema: dict[str, Any]

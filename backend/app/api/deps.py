@@ -21,7 +21,9 @@ from app.core.errors import AuthenticationError, RateLimitedError
 from app.core.rate_limit import RateLimiter
 from app.core.security import Principal, TokenService
 from app.db.session import session_scope
+from app.kb.embeddings import Embedder
 from app.kb.knowledge_base import KnowledgeBase
+from app.kb.retriever import HybridRetriever
 from app.services.platform import ServiceContext, utcnow
 
 _bearer = HTTPBearer(auto_error=False, description="JWT issued by POST /api/v1/auth/token")
@@ -38,6 +40,8 @@ class Container:
     llm: LLMClient
     tool_client: ToolApiClient
     agent: AgentService
+    retriever: HybridRetriever
+    embedder: Embedder | None = None
 
 
 def get_container(request: Request) -> Container:

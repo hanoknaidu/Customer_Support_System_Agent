@@ -19,7 +19,7 @@ Customer-Support-System/
 ├── _DB/                   SQLite source schema, seed fixtures, generator, ecommerce.db
 ├── docs/API_DESIGN.md     architecture + endpoint specification
 ├── docker-compose.yml     postgres:16, redis:7, migrate job, api
-├── frontend/              React chat UI (Phase 1: mock data); see frontend/README.md
+├── frontend/              React chat UI on the Agentic APIs; see frontend/README.md
 └── backend/
     ├── app/
     │   ├── api/           routers + dependencies (HTTP only)
@@ -38,15 +38,19 @@ Customer-Support-System/
     └── tests/             unit/ (no external deps) and integration/ (PostgreSQL)
 ```
 
-## Frontend (Phase 1)
+## Frontend
 
-A ChatGPT-style support chat UI (sidebar history, multi-turn chat, prompt bar) on mock data:
+A ChatGPT-style support chat UI (sign-in, sidebar history, multi-turn chat streamed over SSE) on the
+Agentic APIs. Start the backend on :8000 (below), then:
 
 ```bash
-cd frontend && npm install && npm run dev   # http://localhost:5173
+cd frontend && npm install && npm run dev   # http://localhost:5173, proxies /api to :8000
 ```
 
-Details, data model and the Phase 2 hand-off are in [frontend/README.md](frontend/README.md).
+Sign in with a fixture order and its checkout email, e.g. `ORD-100001` / `jordan.lee@example.com`.
+Replies need an LLM key in `backend/.env`; without one the chat says the assistant is unavailable.
+`VITE_USE_MOCK=true npm run dev` runs the original in-browser mock instead. See
+[frontend/README.md](frontend/README.md).
 
 ## Quick start (Docker)
 
@@ -55,17 +59,19 @@ cp backend/.env.example backend/.env      # set ANTHROPIC_API_KEY (and a real JW
 docker compose up --build                 # db + redis + migrate/seed + api on http://localhost:8100
 ```
 
-The `migrate` job runs `alembic upgrade head`, then loads `_DB/ecommerce.db` (~81k rows) unless data
-already exists. Host ports are offset (Postgres 5433, Redis 6380, API 8100) to avoid local clashes.
+The `migrate` job runs `alembic upgrade head`, loads `_DB/ecommerce.db` (~81k rows) unless data
+already exists, then ingests the KB into the vector index (unchanged chunks are skipped). The database
+image is `postgres:16-alpine` with pgvector compiled in (`backend/docker/postgres/Dockerfile`). Host ports are offset (Postgres 5433, Redis 6380, API 8100) to avoid local clashes.
 
 Talk to the agent from a terminal:
 
 ```bash
-cd backend && uv run python -m scripts.chat --order ORD-100001 --email jordan.lee@example.com
+cd backend && uv run python -m scripts.chat --order ORD-100001 --email jordan.lee@example.com [--model gpt-6.2-sol]
 ```
 
-Without an Anthropic credential the Tool APIs work and `/agent/chat` returns
-`503 AGENT_UNAVAILABLE` ("no Anthropic credentials configured"). `/agent/health` shows the same.
+Without any model credential the Tool APIs work and `/agent/chat` returns `503 AGENT_UNAVAILABLE`
+("no enabled model has provider credentials"). With only one provider's key, only that provider's
+models appear in `GET /agent/models`. `/agent/health` shows per-provider status.
 
 ## Local development (API on the host)
 
@@ -78,6 +84,7 @@ uv sync                                        # creates .venv with runtime + de
 cp .env.example .env                           # edit ANTHROPIC_API_KEY, JWT_SECRET
 uv run alembic upgrade head
 uv run python -m scripts.load_data             # full dataset; --minimal = 11 eval orders only
+uv run python -m scripts.ingest_kb             # vector index for RAG (downloads the 67 MB embedding model once)
 uv run uvicorn app.main:app --reload --port 8010
 ```
 
@@ -86,6 +93,7 @@ Data scripts:
 | Command | What it does |
 |---|---|
 | `python -m scripts.load_data [--minimal] [--truncate] [--if-empty]` | Load `_DB` into Postgres. Dates are shifted forward by whole days so "delivered 19 days ago" stays true on the day you load (`--no-shift-dates` to keep them) |
+| `python -m scripts.ingest_kb [--rebuild]` | Embed the KB into the vector index (`kb_chunks`). Safe to rerun: only changed chunks are re-embedded |
 | `python -m scripts.verify_policy_parity` | Compare the policy engine with `_DB`'s `v_refund_eligibility` view for all 6,011 orders (0 unexpected mismatches) |
 | `python -m scripts.issue_token customer CUST1001` / `agent CUST1001 [--write refunds:write]` / `staff 3` | Mint dev tokens for curl/Postman |
 | `bash ../_DB/build.sh` | Regenerate the SQLite source (dates relative to the build day) |
@@ -99,12 +107,16 @@ All settings are environment variables (see `backend/.env.example` and `app/core
 | `DATABASE_URL` | `postgresql+asyncpg://support:support@localhost:5433/support` | |
 | `REDIS_URL` | unset | Shared rate limiting across replicas; in-memory if unset |
 | `JWT_SECRET` | dev value | **Required** in `ENVIRONMENT=production` (startup fails otherwise) |
-| `ANTHROPIC_API_KEY` | unset | Or `ANTHROPIC_AUTH_TOKEN` / an `ant auth login` profile |
-| `LLM_MODEL` / `LLM_CLASSIFIER_MODEL` | `claude-opus-5-5` | Classifier can be pointed at a cheaper model |
-| `LLM_EFFORT` / `LLM_CLASSIFIER_EFFORT` | `medium` / `low` | |
-| `LLM_REFUSAL_FALLBACK` | `true` | Server-side refusal fallback (beta `server-side-fallback-2026-07-01`) |
+| `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` | unset | A provider's models are offered only when its key is set (Anthropic also accepts `ANTHROPIC_AUTH_TOKEN` or an `ant auth login` profile) |
+| `LLM_MODELS` | all 5 catalog models | Comma-separated allow-list: `claude-sonnet-5-5,claude-opus-5-5,claude-haiku-5-5,gpt-6.2-sol,gpt-6-luna` |
+| `LLM_DEFAULT_MODEL` | `claude-sonnet-5-5` | Used when the chat request has no `model` |
+| `LLM_EFFORT` | `medium` | |
+| `LLM_REFUSAL_FALLBACK` | `false` | `true` lets Anthropic re-run a refused request on another model |
 | `TOOL_API_BASE_URL` | unset | Unset = in-process transport; set to split agent and tool tiers |
-| `AGENT_MAX_TOOL_ROUNDS` / `AGENT_MAX_TOOL_CALLS` | 8 / 20 | Step limits per run |
+| `AGENT_MAX_ITERATIONS` / `AGENT_MAX_TOOL_CALLS` | 10 / 20 | ReAct loop: model calls and tool calls per message |
+| `AGENT_RUN_TIMEOUT_S` / `AGENT_RUN_STALE_AFTER_S` | 180 / 240 | Wall-clock limit per message; the stale value must be higher |
+| `KB_EMBEDDING_PROVIDER` / `KB_EMBEDDING_MODEL` | `fastembed` / `BAAI/bge-small-en-v1.5` | Local embeddings for hybrid retrieval; `none` = BM25 only |
+| `FREE_SHIPPING_THRESHOLD` | "the amount shown at checkout" | Fills `{{FREE_SHIPPING_THRESHOLD}}` in SHIP-001; set the real amount |
 | `AGENT_CONFIRMATION_TTL_S` | 900 | Pending-action expiry |
 | `REFUND_WINDOW_DAYS` / `AGENT_APPROVAL_LIMIT_CENTS` | 30 / 10000 | Tests assert parity with `_KB` front matter |
 | `HOLIDAY_RETURN_EXTENSION` | `true` | RET-008 (Oct 1–Dec 31 purchases returnable to Jan 31) |
@@ -117,7 +129,7 @@ All settings are environment variables (see `backend/.env.example` and `app/core
 ```bash
 docker compose up -d db          # integration tests use the support_test database (created by initdb)
 cd backend
-uv run pytest                    # 148 tests: unit + integration
+uv run pytest                    # 187 tests: unit + integration
 uv run pytest tests/unit         # no external dependencies
 uv run ruff check app tests scripts
 ```

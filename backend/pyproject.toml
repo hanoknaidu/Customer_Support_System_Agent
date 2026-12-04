@@ -19,6 +19,9 @@ dependencies = [
     "redis>=5.0",
     "prometheus-client>=0.20",
     "pyyaml>=6.0",
+    "openai>=2.0",
+    "fastembed>=0.7",
+    "pgvector>=0.4",
 ]
 
 [dependency-groups]

@@ -1,23 +1,26 @@
 import type { AgentContext } from "../lib/context";
-import type { Citation, Customer, MessageId } from "../types";
+import type { Citation, ConversationId, Customer, MessageId, Turn } from "../types";
 
 /**
- * The one seam between the UI and the agent. Phase 1 ships MockChatClient; Phase 2 adds an HTTP
- * client for `POST /api/v1/agent/chat` behind this same interface, so no component changes.
+ * The one seam between the UI and the backend. HttpChatClient talks to the FastAPI Agentic APIs;
+ * MockChatClient answers in the browser (VITE_USE_MOCK=true) for demos without a backend.
  *
- * Wire mapping for Phase 2 (backend/app/schemas/agent.py → ChatRequest / ChatResponse):
- *   customer.customerId  → customer_id
- *   conversationId       → session_id
- *   message              → message
- *   context.history      → not sent today: the backend rebuilds history from session_id. Kept on
- *                          the request so the Phase 3 harness can take client-held context if needed.
- *   response.reply       ← reply
- *   response.citations   ← citations[] {policy_id, title}
- *   response.messageId   ← the assistant message_id, once the chat response carries it
+ * Wire mapping (backend/app/schemas/agent.py):
+ *   conversationId       ↔ session_id
+ *   listConversations    ← GET    /agent/sessions                     (ConversationOut page)
+ *   loadTurns            ← GET    /agent/sessions/{id}/messages        (MessageOut pages → turns)
+ *   createConversation   → POST   /agent/sessions                     (idempotent)
+ *   deleteConversation   → DELETE /agent/sessions/{id}
+ *   sendMessage          → POST   /agent/chat/stream                  (SSE: accepted, message, done | error)
+ *     customer           → customer_id ("me": the token decides who the customer is)
+ *     message            → message
+ *     context.history    → not sent: the backend rebuilds history from session_id
+ *     reply / citations  ← message.reply / message.citations[] {policy_id, title}
+ *     messageId          ← message.message_id (the stored assistant message)
  */
 export interface SendMessageRequest {
   customer: Customer;
-  conversationId: string;
+  conversationId: ConversationId;
   humanMessageId: MessageId;
   message: string;
   context: AgentContext;
@@ -30,7 +33,19 @@ export interface SendMessageResponse {
   messageId?: MessageId;
 }
 
+/** A sidebar entry, before its turns are loaded. */
+export interface ConversationSummary {
+  conversationId: ConversationId;
+  title: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface ChatClient {
+  listConversations(): Promise<ConversationSummary[]>;
+  loadTurns(conversationId: ConversationId): Promise<Turn[]>;
+  createConversation(conversationId: ConversationId): Promise<void>;
+  deleteConversation(conversationId: ConversationId): Promise<void>;
   sendMessage(request: SendMessageRequest): Promise<SendMessageResponse>;
 }
 

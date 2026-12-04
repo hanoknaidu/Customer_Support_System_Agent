@@ -34,6 +34,7 @@ from app.models.catalog import (
     SupportStaff,
     Warehouse,
 )
+from app.models.kb import KbChunk
 from app.models.orders import (
     Order,
     OrderItem,
@@ -50,7 +51,7 @@ from app.models.support import AgentAction, Approval, SupportTicket, TicketMessa
 __all__ = [
     "Address", "AgentAction", "AgentMessage", "AgentPendingAction", "AgentRun", "AgentRunStep", "AgentSession",
     "AgentToolInvocation", "Approval", "AuditLog", "Brand", "Carrier", "Category", "Claim", "Customer",
-    "GiftCard", "IdempotencyRecord", "Inventory", "Order", "OrderItem", "OrderPromotion", "OrderStatusHistory",
+    "GiftCard", "IdempotencyRecord", "Inventory", "KbChunk", "Order", "OrderItem", "OrderPromotion", "OrderStatusHistory",
     "Payment", "PaymentDispute", "PaymentMethod", "PrivacyRequest", "Product", "ProductVariant", "Promotion",
     "Refund", "Return", "ReturnItem", "Shipment", "ShipmentEvent", "ShipmentItem", "StoreCredit",
     "SupportStaff", "SupportTicket", "TicketMessage", "Warehouse", "Warranty", "WarrantyClaim",

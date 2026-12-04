@@ -2,6 +2,10 @@
 
 > Scope: assessment only. No tools are converted in this phase. Companion to
 > [API_DESIGN.md](API_DESIGN.md).
+>
+> **Update 2026-11-26:** implemented as **13 tools** (12 API + 1 retrieval), not 9. `propose_action` became
+> four flat tools and `escalate_to_human` stayed separate, so the schemas work on every provider. See
+> [AGENT_DESIGN.md §6](AGENT_DESIGN.md).
 
 ## 1. Summary
 

@@ -8,14 +8,17 @@ from __future__ import annotations
 
 import uuid
 from collections import defaultdict
+from collections.abc import Mapping
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.errors import NotFoundError
 from app.core.security import Principal, Scope
+from app.domain import enums as E
 from app.models import AgentRun, AgentSession
 from app.repositories.agent import AgentRepository
 from app.schemas.agent import (
+    Citation,
     MessageOut,
     PendingActionOut,
     RunOut,
@@ -27,6 +30,7 @@ from app.schemas.agent import (
     UsageOut,
 )
 from app.schemas.common import Page, customer_ref
+from app.services.conversations import derive_title
 from app.services.platform import utcnow
 
 
@@ -42,6 +46,9 @@ class AgentQueryService:
         s = await self.repo.get_session(session_id)
         if s is None or not self._can_see(s.customer_id):
             raise NotFoundError("Session not found.", code="SESSION_NOT_FOUND")
+        # A customer who deleted a conversation no longer sees it; staff still can, for audit.
+        if s.status is E.SessionStatus.CLOSED and not self.p.has_scope(Scope.AGENT_ADMIN):
+            raise NotFoundError("Session not found.", code="SESSION_NOT_FOUND")
         return s
 
     async def _run(self, run_id: uuid.UUID) -> AgentRun:
@@ -53,10 +60,12 @@ class AgentQueryService:
     @staticmethod
     def run_out(r: AgentRun) -> RunOut:
         return RunOut(run_id=r.run_id, session_id=r.session_id, trigger=r.trigger.value, status=r.status.value,
-                      intent=r.intent, intent_confidence=r.intent_confidence, model=r.model, llm_calls=r.llm_calls,
+                      intent=r.intent, intent_confidence=r.intent_confidence, model=r.model, provider=r.provider,
+                      iterations=r.iterations, stop_reason=r.stop_reason, llm_calls=r.llm_calls,
                       tool_calls=r.tool_calls,
                       usage=UsageOut(llm_calls=r.llm_calls, input_tokens=r.input_tokens, output_tokens=r.output_tokens,
-                                     cache_read_tokens=r.cache_read_tokens, cache_write_tokens=r.cache_write_tokens),
+                                     cache_read_tokens=r.cache_read_tokens, cache_write_tokens=r.cache_write_tokens,
+                                     cost_usd=r.cost_usd),
                       policy_ids=list(r.policy_ids or []), error_code=r.error_code, error_message=r.error_message,
                       correlation_id=r.correlation_id, started_at=r.started_at, finished_at=r.finished_at,
                       duration_ms=r.duration_ms)
@@ -64,16 +73,22 @@ class AgentQueryService:
     async def session(self, session_id: str) -> SessionOut:
         s = await self._session(session_id)
         pending = await self.repo.pending_actions(session_id, utcnow())
-        return SessionOut(session_id=s.session_id, customer_id=customer_ref(s.customer_id), status=s.status.value,
+        first = (await self.repo.first_user_messages([session_id])).get(session_id)
+        return SessionOut(session_id=s.session_id, title=derive_title(first), customer_id=customer_ref(s.customer_id), status=s.status.value,
                           channel=s.channel, message_count=s.message_count, run_count=s.run_count,
                           last_intent=s.last_intent, active_run_id=s.active_run_id, pending_actions=len(pending),
                           created_at=s.created_at, last_activity_at=s.last_activity_at)
 
-    async def messages(self, session_id: str, page: int, page_size: int) -> Page[MessageOut]:
+    async def messages(self, session_id: str, page: int, page_size: int,
+                       policy_titles: Mapping[str, str] | None = None) -> Page[MessageOut]:
         await self._session(session_id)
         rows, total = await self.repo.list_messages(session_id, page, page_size)
+        titles = policy_titles or {}
         items = [MessageOut(message_id=m.message_id, run_id=m.run_id, role=m.role.value, content=m.content,
-                            created_at=m.created_at, metadata=m.metadata_ or {}) for (m,) in rows]
+                            created_at=m.created_at, metadata=m.metadata_ or {},
+                            citations=[Citation(policy_id=p, title=titles.get(p))
+                                       for p in (m.metadata_ or {}).get("citations") or []][:12])
+                 for (m,) in rows]
         return Page(items=items, page=page, page_size=page_size, total=total, has_next=page * page_size < total)
 
     async def actions(self, session_id: str) -> list[PendingActionOut]:

@@ -1,15 +1,27 @@
+import type { ConversationSummary } from "../api/chatClient";
 import { generateTitle } from "../lib/title";
 import type { Citation, Conversation, ConversationId, MessageId, Turn, TurnId } from "../types";
+
+export type ListStatus = "loading" | "ready" | "error";
 
 export interface ChatState {
   conversations: Conversation[];
   /** null = the "new chat" screen; the conversation is created on the first send. */
   activeConversationId: ConversationId | null;
+  /** The sidebar list from the server. */
+  listStatus: ListStatus;
 }
 
 export type ChatAction =
   | { type: "conversation/select"; conversationId: ConversationId | null }
   | { type: "conversation/delete"; conversationId: ConversationId }
+  | { type: "conversations/loading" }
+  | { type: "conversations/failed" }
+  /** Server list arrived. Conversations already in memory keep their turns; new ones are summaries. */
+  | { type: "conversations/load"; summaries: ConversationSummary[] }
+  /** A conversation's turns arrived. Ignored once the conversation has turns of its own. */
+  | { type: "conversation/hydrate"; conversationId: ConversationId; turns: Turn[] }
+  | { type: "conversation/hydrateFailed"; conversationId: ConversationId; error: string }
   /** Appends a turn; creates the conversation (titled from this question) if it doesn't exist. */
   | { type: "turn/start"; conversationId: ConversationId; turn: Turn; now: string }
   | {
@@ -27,7 +39,7 @@ export type ChatAction =
   /** Resets a stopped/failed AI response to pending under a fresh message ID. */
   | { type: "turn/retry"; conversationId: ConversationId; turnId: TurnId; aiMessageId: MessageId; now: string };
 
-export const emptyState: ChatState = { conversations: [], activeConversationId: null };
+export const emptyState: ChatState = { conversations: [], activeConversationId: null, listStatus: "loading" };
 
 function updateTurn(
   state: ChatState,
@@ -58,9 +70,42 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
 
     case "conversation/delete":
       return {
+        ...state,
         conversations: state.conversations.filter((c) => c.conversationId !== action.conversationId),
         activeConversationId:
           state.activeConversationId === action.conversationId ? null : state.activeConversationId,
+      };
+
+    case "conversations/loading":
+      return { ...state, listStatus: "loading" };
+
+    case "conversations/failed":
+      return { ...state, listStatus: "error" };
+
+    case "conversations/load": {
+      const known = new Set(state.conversations.map((c) => c.conversationId));
+      const added: Conversation[] = action.summaries
+        .filter((s) => !known.has(s.conversationId))
+        .map((s) => ({ ...s, turns: [], needsTurns: true }));
+      return { ...state, conversations: [...state.conversations, ...added], listStatus: "ready" };
+    }
+
+    case "conversation/hydrate":
+      return {
+        ...state,
+        conversations: state.conversations.map((c) =>
+          c.conversationId === action.conversationId && c.needsTurns
+            ? { ...c, turns: action.turns, needsTurns: false, loadError: undefined }
+            : c,
+        ),
+      };
+
+    case "conversation/hydrateFailed":
+      return {
+        ...state,
+        conversations: state.conversations.map((c) =>
+          c.conversationId === action.conversationId && c.needsTurns ? { ...c, loadError: action.error } : c,
+        ),
       };
 
     case "turn/start": {
@@ -73,7 +118,11 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
           updatedAt: action.now,
           turns: [action.turn],
         };
-        return { conversations: [created, ...state.conversations], activeConversationId: action.conversationId };
+        return {
+          ...state,
+          conversations: [created, ...state.conversations],
+          activeConversationId: action.conversationId,
+        };
       }
       return {
         ...state,

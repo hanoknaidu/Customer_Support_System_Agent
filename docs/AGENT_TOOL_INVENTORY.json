@@ -1,0 +1,574 @@
+[
+  {
+    "name": "find_orders",
+    "description": "List the customer's orders, newest first. Use when the order number is not known.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "status": {
+          "enum": [
+            "any",
+            "pending",
+            "processing",
+            "shipped",
+            "out_for_delivery",
+            "delivered",
+            "cancelled",
+            "returned",
+            "exception"
+          ],
+          "type": "string"
+        },
+        "placed_from": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "YYYY-MM-DD or null."
+        },
+        "placed_to": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "YYYY-MM-DD or null."
+        },
+        "page": {
+          "description": "1 for the newest 10 orders.",
+          "type": "integer"
+        }
+      },
+      "type": "object",
+      "required": [
+        "status",
+        "placed_from",
+        "placed_to",
+        "page"
+      ]
+    }
+  },
+  {
+    "name": "get_order",
+    "description": "Order details, status, next step and items (with order_item_id). Add sections: tracking (carrier, scans, split shipments, days late), after_sales (existing refunds and returns), payment (charges, declines, disputes), invoice.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "order_number": {
+          "description": "Order number, e.g. ORD-100001.",
+          "type": "string"
+        },
+        "include": {
+          "description": "Extra sections; [] for none. payment and invoice are audited: request only when the customer asks about them.",
+          "items": {
+            "enum": [
+              "tracking",
+              "after_sales",
+              "payment",
+              "invoice"
+            ],
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "order_number",
+        "include"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "name": "check_eligibility",
+    "description": "Authoritative, read-only decision on a refund, return, cancellation or delay credit: verdict, reasons, amounts, approvals needed, policy_ids. Call before discussing whether one is possible.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "order_number": {
+          "description": "Order number, e.g. ORD-100001.",
+          "type": "string"
+        },
+        "action": {
+          "enum": [
+            "refund",
+            "return",
+            "cancel",
+            "delay_credit"
+          ],
+          "type": "string"
+        },
+        "reason": {
+          "description": "Customer's reason. change_of_mind unless they report a fault; not_applicable for cancel and delay_credit.",
+          "enum": [
+            "change_of_mind",
+            "wrong_size",
+            "defective",
+            "damaged",
+            "wrong_item",
+            "missing_item",
+            "not_as_described",
+            "other",
+            "not_applicable"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "order_number",
+        "action",
+        "reason"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "name": "propose_refund",
+    "description": "Prepare a refund for the customer to confirm. Executes nothing. Only when they explicitly request a refund.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "order_number": {
+          "description": "Order number, e.g. ORD-100001.",
+          "type": "string"
+        },
+        "reason": {
+          "enum": [
+            "change_of_mind",
+            "wrong_size",
+            "defective",
+            "damaged",
+            "wrong_item",
+            "missing_item",
+            "not_as_described",
+            "other"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "order_number",
+        "reason"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "name": "propose_return",
+    "description": "Prepare a return for the customer to confirm. Executes nothing. Only when they explicitly request a return or exchange.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "order_number": {
+          "description": "Order number, e.g. ORD-100001.",
+          "type": "string"
+        },
+        "reason": {
+          "enum": [
+            "change_of_mind",
+            "wrong_size",
+            "defective",
+            "damaged",
+            "wrong_item",
+            "missing_item",
+            "not_as_described",
+            "other"
+          ],
+          "type": "string"
+        },
+        "resolution": {
+          "enum": [
+            "refund",
+            "exchange",
+            "store_credit"
+          ],
+          "type": "string"
+        },
+        "items": {
+          "description": "Lines to return; [] for every returnable line.",
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "order_item_id": {
+                "description": "order_item_id from get_order or check_eligibility.",
+                "type": "integer"
+              },
+              "quantity": {
+                "description": "How many units to return.",
+                "type": "integer"
+              },
+              "condition": {
+                "description": "Item condition as stated by the customer.",
+                "enum": [
+                  "new",
+                  "opened"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "order_item_id",
+              "quantity",
+              "condition"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "order_number",
+        "reason",
+        "resolution",
+        "items"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "name": "propose_cancellation",
+    "description": "Prepare an order cancellation for the customer to confirm. Executes nothing. Only when they explicitly request it.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "order_number": {
+          "description": "Order number, e.g. ORD-100001.",
+          "type": "string"
+        },
+        "reason": {
+          "description": "Customer's reason.",
+          "type": "string"
+        },
+        "delay_related": {
+          "description": "True if cancelling because the order is late.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "order_number",
+        "reason",
+        "delay_related"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "name": "propose_delay_credit",
+    "description": "Prepare a goodwill store credit for a late order, for the customer to confirm. Executes nothing.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "order_number": {
+          "description": "Order number, e.g. ORD-100001.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "order_number"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "name": "create_ticket",
+    "description": "Open a support ticket or an item claim (damaged, defective, wrong, missing). Moves no money. For urgent or mandatory handoff use escalate_to_human.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "category": {
+          "enum": [
+            "refunds",
+            "returns",
+            "shipping",
+            "delays",
+            "damaged",
+            "payments",
+            "account",
+            "warranty",
+            "promotions",
+            "order_management",
+            "other"
+          ],
+          "type": "string"
+        },
+        "subject": {
+          "type": "string"
+        },
+        "description": {
+          "description": "What happened and what the customer wants. No card data.",
+          "type": "string"
+        },
+        "order_number": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Related order, or null."
+        },
+        "claim_type": {
+          "description": "Set for item claims; photos are then requested.",
+          "enum": [
+            "none",
+            "damaged",
+            "defective",
+            "wrong_item",
+            "missing_item",
+            "missing_part"
+          ],
+          "type": "string"
+        },
+        "order_item_id": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Affected line from get_order, or null."
+        },
+        "policy_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Governing policy id, or null."
+        }
+      },
+      "required": [
+        "category",
+        "subject",
+        "description",
+        "order_number",
+        "claim_type",
+        "order_item_id",
+        "policy_id"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "name": "escalate_to_human",
+    "description": "Hand the conversation to a human now, with a summary so the customer need not repeat anything.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "reason": {
+          "description": "Trigger, with its policy id.",
+          "type": "string"
+        },
+        "summary": {
+          "description": "Handoff: issue, checks made, outcome wanted.",
+          "type": "string"
+        },
+        "category": {
+          "enum": [
+            "refunds",
+            "returns",
+            "shipping",
+            "delays",
+            "damaged",
+            "payments",
+            "account",
+            "warranty",
+            "promotions",
+            "order_management",
+            "other"
+          ],
+          "type": "string"
+        },
+        "order_number": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Related order, or null."
+        },
+        "priority": {
+          "description": "urgent for safety, threats or fraud.",
+          "enum": [
+            "normal",
+            "high",
+            "urgent"
+          ],
+          "type": "string"
+        },
+        "policy_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Governing policy id, or null."
+        }
+      },
+      "required": [
+        "reason",
+        "summary",
+        "category",
+        "order_number",
+        "priority",
+        "policy_id"
+      ],
+      "type": "object"
+    }
+  },
+  {
+    "name": "get_account",
+    "description": "Customer profile, loyalty tier, store credit, masked payment methods, order and open-ticket counts.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {},
+      "type": "object",
+      "required": []
+    }
+  },
+  {
+    "name": "get_tickets",
+    "description": "The customer's support tickets, or one ticket with its messages.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "ticket_number": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "One ticket, e.g. TKT-1001; null lists all."
+        }
+      },
+      "type": "object",
+      "required": [
+        "ticket_number"
+      ]
+    }
+  },
+  {
+    "name": "search_products",
+    "description": "Search the catalog, or get one product by SKU: price, stock, return rules, warranty.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "query": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Title, brand or SKU words, or null."
+        },
+        "sku": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Exact SKU for full details, or null."
+        },
+        "category": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Category slug, or null."
+        },
+        "in_stock_only": {
+          "type": "boolean"
+        }
+      },
+      "type": "object",
+      "required": [
+        "query",
+        "sku",
+        "category",
+        "in_stock_only"
+      ]
+    }
+  },
+  {
+    "name": "search_policies",
+    "description": "Retrieve store policy passages with policy_id and score. Use for every policy question. Results marked agent_reference_only must not be quoted.",
+    "input_schema": {
+      "additionalProperties": false,
+      "properties": {
+        "query": {
+          "description": "The policy question in natural language, restated so it stands alone.",
+          "type": "string"
+        },
+        "policy_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Set only to read one full article, e.g. REF-001; otherwise null."
+        },
+        "category": {
+          "enum": [
+            "any",
+            "refunds",
+            "returns",
+            "damaged-or-wrong-items",
+            "shipping-and-delivery",
+            "delays-and-compensation",
+            "order-management",
+            "payments-and-billing",
+            "account-and-privacy",
+            "warranty",
+            "product-specific-rules",
+            "store-credit-and-promotions",
+            "escalation",
+            "contact-and-hours"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "query",
+        "policy_id",
+        "category"
+      ],
+      "type": "object"
+    }
+  }
+]

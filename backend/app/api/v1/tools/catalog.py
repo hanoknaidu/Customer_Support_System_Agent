@@ -78,13 +78,17 @@ async def get_product(sku: Annotated[str, Path(max_length=64, pattern=r"^[A-Za-z
 async def kb_search(
     container: ContainerDep, _: Annotated[object, Depends(Authorized(Scope.KB_READ))],
     q: str = Query(min_length=2, max_length=300), category: str | None = Query(None, max_length=60),
-    limit: int = Query(5, ge=1, le=10),
+    limit: int | None = Query(None, ge=1, le=10, description="Defaults to KB_DEFAULT_TOP_K"),
 ) -> KbSearchOut:
-    hits = container.kb.search(q, top_k=limit, category=category)
-    return KbSearchOut(query=q, results=[
-        KbSearchHit(policy_id=h.article.policy_id, title=h.article.title, category=h.article.category,
-                    section=h.section, text=h.text, score=h.score,
-                    agent_reference_only=h.article.agent_reference_only) for h in hits])
+    """Hybrid retrieval (pgvector + BM25, reciprocal rank fusion). Falls back to BM25 if vector search
+    is unavailable; returns no results when nothing clears the relevance threshold."""
+    res = await container.retriever.search(q, top_k=limit or container.settings.kb_default_top_k, category=category)
+    note = ("No policy matched this question. Do not guess; say you cannot confirm it and offer a ticket."
+            if not res.hits else None)
+    return KbSearchOut(query=q, mode=res.mode, note=note, results=[
+        KbSearchHit(policy_id=h.policy_id, title=h.title, category=h.category, section=h.section, text=h.text,
+                    score=h.score, agent_reference_only=h.agent_reference_only, summary=h.summary)
+        for h in res.hits])
 
 
 @kb.get("/articles", response_model=list[KbArticleSummary], summary="List policy articles")

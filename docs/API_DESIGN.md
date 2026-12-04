@@ -22,7 +22,7 @@ confirms, and anything above the $100 agent limit goes to a human approval queue
                  │ AgentService (run lifecycle, single-flight per session)
                  ▼
  ┌──────────── LangGraph run ─────────────┐        ┌── agent persistence (own tables) ──┐
- │ guard → classify → agent ⇄ tools → finalize │──▶ │ sessions, messages, runs, steps,    │
+ │ guard → prepare → agent ⇄ tools → finalize  │──▶ │ sessions, messages, runs, steps,    │
  └──────────┬─────────────────────────────┘        │ tool invocations, pending actions   │
             │ ToolApiClient: HTTP + delegated JWT  └─────────────────────────────────────┘
             │ (cid = customer, act = agent run, read scopes; one write scope only on confirm)
@@ -107,21 +107,47 @@ session.
 
 | Method | Path | Purpose |
 |---|---|---|
-| POST | `/agent/chat` | Run one agent turn. Body `{customer_id, session_id?, message}`; `customer_id` must match the token |
+| GET | `/agent/sessions` | The customer's open conversations, most recently active first, paginated. Each has a `title` derived from its first question and a `busy` flag |
+| POST | `/agent/sessions` | Start a conversation. Body `{session_id?}`: the client may supply the id (the frontend sends a UUID). Idempotent: `201` when created, `200` when it is already the caller's open conversation, `409 SESSION_ID_UNAVAILABLE` otherwise |
+| DELETE | `/agent/sessions/{session_id}` | Delete a conversation for the customer (`204`). Soft: the session is closed and disappears from the customer's list, history and chat, and actions awaiting confirmation in it are withdrawn (`superseded`). Staff keep it for audit. `409 SESSION_BUSY` while a reply is running |
+| POST | `/agent/chat` | Run one agent turn. Body `{customer_id, session_id?, message, model?}`; `customer_id` must match the token (or be `me`); an unknown `model` returns `422 MODEL_NOT_AVAILABLE`. The response adds `model`, `iterations`, `stop_reason` |
+| POST | `/agent/chat/stream` | The same turn as Server-Sent Events (see §2.3). The frontend uses this |
 | POST | `/agent/sessions/{session_id}/actions/{action_id}/confirm` | Execute a proposed action (button path) |
 | POST | `/agent/sessions/{session_id}/actions/{action_id}/decline` | Discard a proposed action |
-| GET | `/agent/sessions/{session_id}` | Session info, message/run counts, active run, pending actions |
-| GET | `/agent/sessions/{session_id}/messages` | Conversation history (sanitized), paginated |
+| GET | `/agent/sessions/{session_id}` | Session info, title, message/run counts, active run, pending actions |
+| GET | `/agent/sessions/{session_id}/messages` | Conversation history (sanitized), paginated. Assistant messages carry `citations` (`policy_id` + KB title) |
 | GET | `/agent/sessions/{session_id}/actions` | Proposed actions and outcomes |
 | GET | `/agent/sessions/{session_id}/traces` | Every run in the session with steps and tool invocations |
 | GET | `/agent/runs/{run_id}` | Status, intent, model, token usage (incl. cache reads), policy IDs, duration, error |
 | GET | `/agent/runs/{run_id}/steps` | Ordered execution events |
 | GET | `/agent/runs/{run_id}/tools` | Tool invocations: templated route, HTTP status, outcome, attempts, latency, redacted summary |
 | GET | `/agent/runs/{run_id}/trace` | Run + user message + final response + steps + tools |
+| GET | `/agent/models` | Models the user can choose (enabled in `LLM_MODELS` and the provider has a key); send the `id` as `model` on chat |
 | GET | `/agent/tools` | The tool catalog the model sees (name, description, kind, HTTP mapping, JSON schema) |
 | GET | `/agent/health` | Postgres, KB, LLM (configured? circuit state), Tool API circuit, Redis |
 
+`GET /auth/me` returns the signed-in customer's name and email for the chat UI.
+
 Platform endpoints: `/healthz` (liveness), `/readyz` (Postgres + KB), `/metrics` (Prometheus).
+
+### 2.3 Streaming a turn (`POST /agent/chat/stream`)
+
+Same body as `/agent/chat`. Authentication, ownership, deleted or busy conversations, an unknown
+model and an unavailable LLM all fail **before** the stream opens, as the usual JSON error envelope.
+After that the response is `text/event-stream`:
+
+| Event | Data | When |
+|---|---|---|
+| `accepted` | `{session_id, model}` | At once: the turn passed validation and the run is starting |
+| (comment) | `: keep-alive` | Every 15 s while the agent works, so proxies keep the connection open |
+| `message` | `ChatResponse` plus `message_id` (stored assistant message) and `user_message_id` | The reply |
+| `done` | `{run_id, session_id}` | End of the turn |
+| `error` | `{status, code, message, request_id}` | The run failed after the stream opened. No `message` follows |
+
+Closing the connection (the customer presses Stop) cancels the run, so the conversation is free for
+the next message at once. The run is recorded as `failed` with `error_code=CLIENT_CANCELLED` and a
+`run_cancelled` step (logged at info level, not as a crash). Clients must ignore unknown event names:
+token-level `delta` events are reserved for the agent phase, when the model adapters stream.
 
 ## 3. How the two categories communicate
 
@@ -144,32 +170,46 @@ Platform endpoints: `/healthz` (liveness), `/readyz` (Postgres + KB), `/metrics`
    in flight. The response returns the reply, intent, tools used, citations, token usage and,
    where relevant, `requires_confirmation` or `escalation`.
 
-## 4. The agent (LangGraph)
+## 4. The agent (model + harness)
+
+Full requirements and rationale: [AGENT_DESIGN.md](AGENT_DESIGN.md).
 
 ```
-START → guard → classify → agent ⇄ tools → finalize → END
+START → guard → prepare → agent ⇄ tools → finalize → END        (ReAct: max 10 model calls)
 ```
 
 | Node | Responsibility |
 |---|---|
 | `guard` | Deterministic input guardrails. Scrubs card numbers (Luhn), CVVs, passwords and OTPs **before** anything is stored or sent to the model. Flags prompt injection. Detects mandatory escalations: legal threat, safety, fraud, privacy request, chargeback filed, human requested, repeated abuse. Persists the sanitized message. |
-| `classify` | One structured-output call (JSON schema) for intent, confidence, order numbers, whether an explicit action is requested, and sentiment. Falls back to a keyword heuristic if the model is unavailable. The intent is a hint and a trace field; it never selects a hard-coded tool sequence. |
-| `agent` | One model turn over the 28-tool catalog. Routes to `tools` on `tool_use`, otherwise to `finalize`. After `AGENT_MAX_TOOL_ROUNDS` the model is forced to answer (`tool_choice: none`). |
-| `tools` | Runs every `tool_use` block of the turn concurrently and returns all results in **one** user message. Validates arguments with Pydantic; invalid input, unknown tools and HTTP errors become `is_error` tool results the model can recover from. |
-| `finalize` | Enforces post-conditions: a required escalation the model skipped is created by the platform, and a tool failure that blocked an answer triggers a GUARD-001 handoff. Scrubs third-party emails and card data from the reply, then sets the run status. |
+| `prepare` | Keyword intent label for analytics only (no model call; not sent to the model). Builds the canonical message list: history, the message, and the run context (customer, date, flags, pending action). |
+| `agent` | **Reason**: one call to the model the user selected, through the gateway. Routes to `tools` on tool calls, otherwise to `finalize`. Call 10 is told it is the last step; any tool calls it still requests are not run (`stop_reason=max_iterations`). |
+| `tools` | **Act + observe**: runs every tool call of the turn concurrently and returns all results in **one** message. Validates arguments with Pydantic; invalid input, unknown tools and HTTP errors become error results the model can recover from. An identical repeated read returns the earlier result instead of running again. |
+| `finalize` | Composes the reply for every exit (`completed`, `max_iterations`, `timeout`, `model_unavailable`, `refused`, `invalid_response`), enforces mandatory escalations the model skipped, opens a GUARD-001 handoff when the agent stopped without an answer or a tool failure blocked one, scrubs third-party emails and card data, and sets the run status. |
 
-**Tool catalog** (`GET /agent/tools`):
+**Model gateway** (`app/agent/llm/`): a catalog of models (Claude Sonnet, Opus and Haiku 5.5, GPT-6.2 Sol,
+GPT-6 Luna) and one adapter per provider (Anthropic Messages API, OpenAI Responses API) behind one
+provider-neutral interface. Only the selected model is called; there is no cross-model fallback.
+Each provider has its own retries and circuit breaker.
+
+**Tool catalog** (`GET /agent/tools`, also [AGENT_TOOL_INVENTORY.json](AGENT_TOOL_INVENTORY.json)): 13 tools,
+~1.9k tokens per call (was 28 tools, ~3.3k).
 
 | Kind | Tools |
 |---|---|
-| Read (22: 20 customer, order, product and ticket tools + 2 KB tools) | `search_knowledge_base`, `get_policy_article`, `get_customer_profile`, `get_account_summary`, `get_customer_addresses`, `list_customer_orders`, `get_order_details`, `get_order_status`, `get_order_tracking`, `get_order_items`, `get_order_payment`, `get_order_history`, `get_order_invoice`, `get_delivery_estimate`, `check_refund_eligibility`, `check_return_eligibility`, `check_cancellation_eligibility`, `get_order_refunds`, `get_order_returns`, `search_products`, `get_product`, `list_support_tickets` |
-| Low-risk write | `create_support_ticket` (incl. claims), `escalate_to_human` |
-| Proposal (needs confirmation) | `propose_refund`, `propose_return`, `propose_order_cancellation`, `propose_delay_credit` |
+| Read | `find_orders`, `get_order` (fans out to details + status; opt-in tracking, refunds/returns, payment, invoice), `check_eligibility` (refund / return / cancel / delay credit), `get_account`, `get_tickets`, `search_products` |
+| Retrieval | `search_policies` (hybrid vector + BM25 search of the KB, or one full article by `policy_id`) |
+| Low-risk write | `create_ticket` (incl. claims), `escalate_to_human` |
+| Proposal (needs confirmation) | `propose_refund`, `propose_return`, `propose_cancellation`, `propose_delay_credit` |
 
-Each tool has a when-to-call description, a Pydantic input model compiled to a strict JSON schema
-(all properties required, optional ones nullable, `additionalProperties: false`), an HTTP mapping,
-a compaction function that keeps the context lean, and typed error results. A contract test checks
-that every tool maps to a real route in the published OpenAPI document.
+Each tool has:
+* a when-to-call description;
+* a Pydantic input model compiled to a strict JSON schema that both providers accept (all properties required, optional ones nullable, `additionalProperties: false`, no `oneOf`);
+* a plan of one or more Tool API calls;
+* a compaction function that keeps the context lean;
+* typed error results.
+
+Contract tests check every route against the published OpenAPI document, and the catalog against
+Anthropic's documented strict-tool limits (20 tools, 16 nullable parameters).
 
 ### 4.1 Confirmation protocol (the human-in-the-loop gate)
 
@@ -204,12 +244,12 @@ The model therefore never holds a write-capable token, and a confirmation can't 
   cancelled 153, lost in transit 37, non-returnable 24, approval already queued 21.
 * **KB drift guard:** a test fails if any article's `approval_limit_usd` front matter disagrees with
   `AGENT_APPROVAL_LIMIT_CENTS`, or if REF-001 and DELAY-001 drift from the configured window and tiers.
-* **Retrieval:** articles are chunked at H2 boundaries (the KB's own authoring rule) and ranked
-  with field-weighted BM25 (title ×3, tags ×2, section ×2, body ×1), light stemming and a
-  support-domain synonym map. There is no embedding provider, results are deterministic, and the
-  index is small and held in memory on every replica. `{{STORE_NAME}}`-style placeholders are
-  filled from configuration. `_eval/` is excluded, and `legal/` is marked agent-reference-only.
-  `Retriever` is a protocol, so a vector or hybrid retriever can replace it.
+* **Retrieval (hybrid RAG):**
+  * Articles are chunked at H2 boundaries (the KB's own authoring rule). The "Related" link lists are dropped, leaving 502 chunks.
+  * `python -m scripts.ingest_kb` embeds the chunks with a local model (`BAAI/bge-small-en-v1.5`, 384 dimensions, no API key) into `kb_chunks` (PostgreSQL + pgvector). It re-embeds only changed chunks.
+  * `/kb/search` fuses vector similarity with field-weighted BM25 (reciprocal rank fusion). It keeps at most 2 chunks per article, attaches each article's Summary, and returns nothing below a similarity threshold.
+  * If vectors are unavailable it falls back to BM25 and says so in `mode`.
+  * `{{STORE_NAME}}`-style placeholders are filled from configuration. `_eval/` is excluded, and `legal/` is marked agent-reference-only.
 
 ## 6. Production engineering
 
@@ -230,21 +270,24 @@ The model therefore never holds a write-capable token, and a confirmation can't 
 | Horizontal scale | Stateless app; conversation, run and action state in Postgres; LangGraph compiled once with no checkpointer; single-flight per session via a conditional `UPDATE` |
 | DB | SQLAlchemy 2 async + asyncpg; statement timeout; pool pre-ping; Alembic migrations (`alembic check` reports no drift) |
 
-## 7. LLM usage (Claude via the official Anthropic SDK)
+## 7. LLM usage (multi-provider gateway)
 
-* Model: `claude-opus-5-5` for both the agent and the classifier (configurable per role). Effort is
-  `medium` for the agent and `low` for classification. Adaptive thinking stays on (Opus 5.5 can't
-  disable it), and no sampling parameters are sent.
-* **Prompt caching:** the system prompt and the 28 tool definitions are frozen and deterministic,
-  forming a cached prefix (explicit breakpoint on the system block plus top-level auto-caching for
-  the growing tool loop). Per-run context (customer, date, intent, guardrail flags, pending action)
-  is sent as a mid-conversation `role: "system"` message, so it never invalidates the prefix and
-  carries operator authority the customer can't forge.
-* Within a run the assistant content, thinking blocks included, is appended back unchanged.
-  Across runs only plain text turns are replayed.
-* `tool_choice` stays `auto` (forced tool choice is rejected on Opus 5.5); strict tool schemas
-  guarantee valid arguments.
-* The server-side refusal fallback beta is enabled (`LLM_REFUSAL_FALLBACK=false` turns it off).
+* The user picks the model per message (`model` on `POST /agent/chat`). The default is `LLM_DEFAULT_MODEL`
+  (`claude-sonnet-5-5`). Effort defaults to `medium`. No sampling parameters are sent.
+* **Prompt caching:** the system prompt (~700 tokens, formal tone) and the 13 tool definitions are
+  frozen and byte-stable.
+  * Anthropic: an explicit breakpoint on the system block, plus top-level auto-caching.
+  * OpenAI: automatic prefix caching with a stable `prompt_cache_key`.
+
+  Per-run context is a separate message (an Anthropic mid-conversation system message, or an OpenAI
+  developer message). It never invalidates the prefix and carries operator authority the customer
+  can't forge.
+* Within a run, the provider's own output (Claude thinking blocks, OpenAI encrypted reasoning items)
+  is sent back unchanged. OpenAI runs with `store=false`. Across runs only plain text turns are
+  replayed, which is what makes switching models between messages safe.
+* `tool_choice` stays `auto`. Strict tool schemas guarantee valid arguments on both providers.
+* Anthropic's server-side refusal fallback is **off** by default (`LLM_REFUSAL_FALLBACK=false`),
+  because it would re-run the request on a model the user did not choose.
 
 ## 8. Decisions and trade-offs
 
@@ -254,13 +297,16 @@ The model therefore never holds a write-capable token, and a confirmation can't 
 | Policy logic in a Python engine, not the SQL views | Spec: business logic in services. It is testable as pure functions, covers rules the views can't (non-returnable lines, holiday window, lost packages) and is parity-checked against the view | Two encodings to keep aligned (guarded by the parity script) |
 | Change-of-mind refunds go through a return first | KB eval case 1 ("start return; refund on receipt") and REF-005 | A refund isn't instant for change of mind (by policy) |
 | Tax refunded with the item | PAY-005 is explicit. Legacy `_DB` refund rows exclude tax (e.g. the queued $1,020 laptop) | New refunds differ from historical rows by the item tax |
-| BM25 instead of embeddings | Small, curated, retrieval-optimized corpus; deterministic; no extra provider | Weaker on paraphrase-heavy queries; swappable |
+| Hybrid retrieval (local embeddings + BM25) | Vector search handles paraphrases (top-5 hit rate 20/30 → 25/30 on the benchmark). BM25 keeps exact IDs like `REF-001`. The local model needs no key and works with any chat model | Adds an ingestion step and the pgvector extension. The schema fixes the embedding size at 384 dimensions |
+| Own gateway instead of LiteLLM | Full control of caching and reasoning state. No large dependency holding every API key | One adapter per provider to maintain |
 | Deterministic yes/no confirmation | The LLM can't fabricate consent | Ambiguous replies ("yes, but…") go to the model rather than confirming |
 | No LangGraph checkpointer | State lives in our tables for observability and multi-replica serving | No mid-run resume after a crash (the run is marked failed and the slot released) |
 
 ## 9. Known gaps / next steps
 
-* Streaming responses (SSE) for the chat endpoint.
+* Token-level streaming. `/agent/chat/stream` streams the turn's lifecycle today; `delta` events need
+  streaming in the model adapters and the graph (agent phase).
+* Pending-action confirm/decline buttons in the chat UI. Replying "yes"/"no" works today.
 * A warehouse/staff endpoint to mark returns received (tests set it directly in the DB).
 * Photo upload for claims (claims are opened as `awaiting_photos`).
 * Customer identity is order-number + email (ACCT-001). An OIDC/SSO provider would replace

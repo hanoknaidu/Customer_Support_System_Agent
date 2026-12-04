@@ -127,3 +127,27 @@ describe("buildAgentContext", () => {
     expect(ctx.history.map((m) => m.content)).toEqual(["Q2", "A2", "Q3", "A3"]);
   });
 });
+
+describe("server-loaded conversations", () => {
+  const summary = (id: string) => ({ conversationId: id, title: id, createdAt: T0, updatedAt: T0 });
+
+  it("adds server conversations as summaries and keeps ones already in memory", () => {
+    let s = start(emptyState, "local", turn("1", "Q"));
+    s = chatReducer(s, { type: "conversations/load", summaries: [summary("local"), summary("server")] });
+    expect(s.listStatus).toBe("ready");
+    expect(s.conversations.map((c) => [c.conversationId, Boolean(c.needsTurns)])).toEqual([
+      ["local", false],
+      ["server", true],
+    ]);
+  });
+
+  it("hydrates a summary once, and records a failed load", () => {
+    let s = chatReducer(emptyState, { type: "conversations/load", summaries: [summary("c")] });
+    s = chatReducer(s, { type: "conversation/hydrateFailed", conversationId: "c", error: "offline" });
+    expect(s.conversations[0].loadError).toBe("offline");
+    s = chatReducer(s, { type: "conversation/hydrate", conversationId: "c", turns: [turn("1", "Q")] });
+    expect(s.conversations[0]).toMatchObject({ needsTurns: false, loadError: undefined });
+    const again = chatReducer(s, { type: "conversation/hydrate", conversationId: "c", turns: [] });
+    expect(again.conversations[0].turns).toHaveLength(1);
+  });
+});

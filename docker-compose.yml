@@ -9,7 +9,9 @@ name: support-agent
 
 services:
   db:
-    image: postgres:16-alpine
+    build:
+      context: ./backend/docker/postgres
+    image: support-agent-postgres:16-pgvector
     environment:
       POSTGRES_USER: support
       POSTGRES_PASSWORD: support
@@ -35,12 +37,13 @@ services:
       timeout: 3s
       retries: 20
 
-  # One-shot job: apply migrations, then load the _DB dataset into Postgres.
+  # One-shot job: apply migrations, load the _DB dataset into Postgres, then ingest the KB into
+  # the vector index (both loads skip work that is already done).
   migrate:
     build:
       context: .
       dockerfile: backend/Dockerfile
-    command: ["sh", "-c", "alembic upgrade head && python -m scripts.load_data --if-empty"]
+    command: ["sh", "-c", "alembic upgrade head && python -m scripts.load_data --if-empty && python -m scripts.ingest_kb"]
     env_file:
       - path: backend/.env
         required: false

@@ -12,13 +12,13 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.agent import guardrails
 from app.agent.actions import ActionManager
-from app.agent.graph import RunDeps
-from app.agent.llm import LLMClient
+from app.agent.graph import RunDeps, StopReason, finalize, recursion_limit
+from app.agent.llm import LLMClient, ModelSpec
 from app.agent.prompts import build_system_prompt
 from app.agent.recorder import RunRecorder
 from app.agent.tools.client import ToolApiClient
 from app.agent.tools.executor import ToolExecutor
-from app.agent.tools.registry import anthropic_tools
+from app.agent.tools.registry import tool_definitions
 from app.core.config import Settings
 from app.core.context import get_request_id
 from app.core.errors import ConflictError, ForbiddenError, NotFoundError, UpstreamUnavailableError
@@ -41,7 +41,6 @@ from app.schemas.agent import (
 from app.schemas.common import customer_ref, parse_customer_ref
 
 log = get_logger(__name__)
-RUN_TIMEOUT_S = 150
 
 
 @dataclass
@@ -51,6 +50,9 @@ class _Run:
     recorder: RunRecorder
     started: float
     messages_added: int = 0
+    model: ModelSpec | None = None
+    iterations: int = 0
+    stop_reason: str | None = None
 
 
 class AgentService:
@@ -59,7 +61,7 @@ class AgentService:
         self.sf, self.s, self.llm, self.client, self.tokens, self.graph = (
             session_factory, settings, llm, tool_client, tokens, graph)
         self.system_prompt = build_system_prompt(settings)
-        self.tools_schema = anthropic_tools(settings.llm_strict_tools)
+        self.tools_schema = tool_definitions()
 
     # ------------------------------------------------------------------------------ helpers -
     @staticmethod
@@ -118,7 +120,9 @@ class AgentService:
                 tool_calls=len(r.recorder.tools_used), input_tokens=u.input_tokens, output_tokens=u.output_tokens,
                 cache_read_tokens=u.cache_read_tokens, cache_write_tokens=u.cache_write_tokens,
                 policy_ids=r.recorder.policy_ids, error_code=error_code, error_message=error_message,
-                finished_at=self._now(), duration_ms=duration)
+                finished_at=self._now(), duration_ms=duration,
+                provider=r.model.provider if r.model else None, iterations=r.iterations, stop_reason=r.stop_reason,
+                cost_usd=r.model.cost_usd(u) if r.model else None)
             await repo.release_run_slot(r.session.session_id, r.run.run_id, intent=(intent or {}).get("name"),
                                         messages_added=r.messages_added, now=self._now())
         AGENT_RUNS.labels(status.value).inc()
@@ -126,11 +130,19 @@ class AgentService:
         return duration
 
     async def _release_after_crash(self, r: _Run, exc: BaseException) -> None:
-        log.exception("agent_run_crashed", run_id=str(r.run.run_id), exc_type=type(exc).__name__)
+        # Cancellation means the client went away (Stop in the UI closes the stream): expected, not a crash.
+        cancelled = isinstance(exc, asyncio.CancelledError)
+        if cancelled:
+            log.info("agent_run_cancelled", run_id=str(r.run.run_id))
+        else:
+            log.exception("agent_run_crashed", run_id=str(r.run.run_id), exc_type=type(exc).__name__)
         try:
-            await r.recorder.step(E.StepType.ERROR, "run_failed", E.StepStatus.ERROR, summary=type(exc).__name__)
+            await r.recorder.step(E.StepType.ERROR, "run_cancelled" if cancelled else "run_failed", E.StepStatus.ERROR,
+                                  summary="cancelled by the client" if cancelled else type(exc).__name__)
             await self._finish(r, status=E.RunStatus.FAILED, intent=None, user_msg=None, assistant_msg=None,
-                               error_code="INTERNAL_ERROR", error_message="The run failed unexpectedly.")
+                               error_code="CLIENT_CANCELLED" if cancelled else "INTERNAL_ERROR",
+                               error_message="The customer stopped the reply." if cancelled
+                               else "The run failed unexpectedly.")
         except Exception:  # noqa: BLE001
             log.exception("agent_run_cleanup_failed", run_id=str(r.run.run_id))
 
@@ -153,7 +165,9 @@ class AgentService:
             citations=[Citation(policy_id=p, title=rec.kb_titles.get(p)) for p in rec.policy_ids[:12]],
             usage=UsageOut(llm_calls=rec.llm_calls, input_tokens=rec.usage.input_tokens,
                            output_tokens=rec.usage.output_tokens, cache_read_tokens=rec.usage.cache_read_tokens,
-                           cache_write_tokens=rec.usage.cache_write_tokens),
+                           cache_write_tokens=rec.usage.cache_write_tokens,
+                           cost_usd=r.model.cost_usd(rec.usage) if r.model else None),
+            model=r.model.id if r.model else None, iterations=r.iterations, stop_reason=r.stop_reason,
             latency_ms=duration)
 
     def _actions(self, r: _Run, customer_id: int, now: datetime) -> tuple[ActionManager, str]:
@@ -168,6 +182,7 @@ class AgentService:
         if not self.llm.available:
             raise UpstreamUnavailableError("The assistant is not available right now.", code="AGENT_UNAVAILABLE",
                                            details={"reason": self.llm.unavailable_reason})
+        model = self.llm.resolve(req.model)  # 422 MODEL_NOT_AVAILABLE for unknown / disabled / keyless models
         session = await self._session(req.session_id, customer_id)
         now = self._now()
 
@@ -189,6 +204,7 @@ class AgentService:
                             if m.role == E.ChatRole.USER), [])
 
         r = await self._start_run(session, E.RunTrigger.CHAT)
+        r.model = model
         user_msg_id: dict[str, uuid.UUID] = {}
         try:
             actions, read_token = self._actions(r, customer_id, now)
@@ -196,36 +212,51 @@ class AgentService:
                                     customer_ref=customer_ref(customer_id), read_token=read_token, run_id=r.run.run_id)
 
             async def persist_user(text: str, meta: dict) -> None:
-                user_msg_id["id"] = await self._add_message(r, E.ChatRole.USER, text, meta)
+                user_msg_id["id"] = await self._add_message(r, E.ChatRole.USER, text, {**meta, "model": model.id})
 
             deps = RunDeps(
-                llm=self.llm, settings=self.s, system_prompt=self.system_prompt, tools_schema=self.tools_schema,
-                executor=executor, recorder=r.recorder, customer_ref=customer_ref(customer_id), first_name="",
-                today=now.date().isoformat(), prior_flags=prior_flags,
+                llm=self.llm, model=model, settings=self.s, system_prompt=self.system_prompt,
+                tools_schema=self.tools_schema, executor=executor, recorder=r.recorder,
+                customer_ref=customer_ref(customer_id), today=now.date().isoformat(), prior_flags=prior_flags,
                 pending_summary=pending[0].summary if pending else None, persist_user_message=persist_user,
                 allowed_emails={self.s.support_email.lower()})
-            state = await asyncio.wait_for(
-                self.graph.ainvoke({"user_message": req.message, "history": history},
-                                   config={"configurable": {"deps": deps},
-                                           "recursion_limit": 4 * self.s.agent_max_tool_rounds + 12}),
-                timeout=RUN_TIMEOUT_S)
-            status = E.RunStatus(state["status"])
-            intent = state["intent"].as_dict() if state.get("intent") else None
+            try:
+                state = await asyncio.wait_for(
+                    self.graph.ainvoke({"user_message": req.message, "history": history},
+                                       config={"configurable": {"deps": deps},
+                                               "recursion_limit": recursion_limit(self.s)}),
+                    timeout=self.s.agent_run_timeout_s)
+                reply, status = state["reply"], E.RunStatus(state["status"])
+                r.stop_reason, error_code = state.get("stop_reason"), state.get("error_code")
+                intent = state["intent"].as_dict() if state.get("intent") else None
+            except TimeoutError:
+                # Exit criterion: wall clock. Answer politely instead of a raw 503 (docs/AGENT_DESIGN.md §8.2).
+                await r.recorder.step(E.StepType.ERROR, "run_timeout", E.StepStatus.ERROR,
+                                      summary=f"stopped after {self.s.agent_run_timeout_s:.0f}s",
+                                      data={"iterations": deps.iterations})
+                check = guardrails.check_input(req.message, prior_flags=prior_flags)
+                if "id" not in user_msg_id:
+                    await persist_user(check.sanitized, {"flags": check.flags})
+                reply, status = await asyncio.wait_for(
+                    finalize(deps, sanitized_message=check.sanitized, check=check, final_text=None,
+                             stop_reason=StopReason.TIMEOUT, error_code="AGENT_TIMEOUT"), timeout=30)
+                r.stop_reason, error_code, intent = StopReason.TIMEOUT, "AGENT_TIMEOUT", None
+            r.iterations = deps.iterations
             pending_action = executor.pending_action
-            meta = {"intent": intent, "citations": r.recorder.policy_ids,
-                    "tools": [t.name for t in r.recorder.tools_used],
+            meta = {"intent": intent, "citations": r.recorder.policy_ids, "model": model.id,
+                    "tools": [t.name for t in r.recorder.tools_used], "stop_reason": r.stop_reason,
                     "action_id": str(pending_action.action_id) if pending_action else None,
                     "escalation": executor.escalation.ticket_number if executor.escalation else None}
-            assistant_id = await self._add_message(r, E.ChatRole.ASSISTANT, state["reply"], meta)
+            assistant_id = await self._add_message(r, E.ChatRole.ASSISTANT, reply, meta)
             duration = await self._finish(r, status=status, intent=intent, user_msg=user_msg_id.get("id"),
-                                          assistant_msg=assistant_id, error_code=state.get("error_code"))
-        except (TimeoutError, asyncio.CancelledError, Exception) as exc:
+                                          assistant_msg=assistant_id, error_code=error_code)
+        except (asyncio.CancelledError, Exception) as exc:
             await self._release_after_crash(r, exc)
             if isinstance(exc, TimeoutError):
                 raise UpstreamUnavailableError("The assistant took too long to respond. Please try again.",
                                                code="AGENT_TIMEOUT") from exc
             raise
-        return self._response(r, status=status, reply=state["reply"], intent=intent, duration=duration,
+        return self._response(r, status=status, reply=reply, intent=intent, duration=duration,
                               pending=pending_action, escalation=executor.escalation)
 
     # ------------------------------------------------------------------------------ confirm -
@@ -293,7 +324,7 @@ class AgentService:
                 run_status = (E.RunStatus.ESCALATED if escalation else
                               E.RunStatus.COMPLETED if outcome.ok else E.RunStatus.FAILED)
             else:
-                reply = "No problem - I haven't made any changes. Is there anything else I can help with?"
+                reply = "Understood. I have not made any changes. Is there anything else I can help you with?"
                 new_status, result, run_status = E.PendingActionStatus.DECLINED, None, E.RunStatus.COMPLETED
             async with self.sf() as s, s.begin():
                 a = await AgentRepository(s).get_action(action_id, for_update=True)

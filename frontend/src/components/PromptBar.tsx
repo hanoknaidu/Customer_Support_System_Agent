@@ -4,6 +4,8 @@ import { ArrowUpIcon, StopIcon } from "./Icons";
 
 interface PromptBarProps {
   isReplying: boolean;
+  /** False while the conversation's history is still loading: typing is fine, sending waits. */
+  canSubmit?: boolean;
   onSend: (text: string) => void;
   onStop: () => void;
 }
@@ -17,7 +19,7 @@ const COUNTER_FROM = MAX_MESSAGE_LENGTH - 500;
 
 /** Text-only prompt bar: Enter sends, Shift+Enter adds a line. File uploads are out of scope. */
 export const PromptBar = forwardRef<PromptBarHandle, PromptBarProps>(function PromptBar(
-  { isReplying, onSend, onStop },
+  { isReplying, canSubmit = true, onSend, onStop },
   ref,
 ) {
   const [value, setValue] = useState("");
@@ -32,7 +34,7 @@ export const PromptBar = forwardRef<PromptBarHandle, PromptBarProps>(function Pr
     el.style.height = `${Math.min(el.scrollHeight, MAX_HEIGHT_PX)}px`;
   }, [value]);
 
-  const canSend = value.trim().length > 0 && !isReplying;
+  const canSend = value.trim().length > 0 && !isReplying && canSubmit;
 
   const submit = () => {
     if (!canSend) return;

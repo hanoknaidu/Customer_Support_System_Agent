@@ -1,15 +1,20 @@
 import { useState } from "react";
+import type { ListStatus } from "../state/chatReducer";
 import type { Conversation, ConversationId, Customer } from "../types";
-import { CloseIcon, ComposeIcon, SidebarIcon, TrashIcon } from "./Icons";
+import { CloseIcon, ComposeIcon, RetryIcon, SidebarIcon, SignOutIcon, TrashIcon } from "./Icons";
 
 interface SidebarProps {
   conversations: Conversation[];
   activeConversationId: ConversationId | null;
   customer: Customer;
+  listStatus: ListStatus;
   onNewChat: () => void;
   onSelect: (id: ConversationId) => void;
   onDelete: (id: ConversationId) => void;
   onClose: () => void;
+  onReloadList: () => void;
+  /** Absent in mock mode, where there is no session to end. */
+  onSignOut?: () => void;
 }
 
 const DAY = 86_400_000;
@@ -47,7 +52,8 @@ function initials(name: string) {
 }
 
 export function Sidebar(props: SidebarProps) {
-  const { conversations, activeConversationId, customer, onNewChat, onSelect, onDelete, onClose } = props;
+  const { conversations, activeConversationId, customer, listStatus, onNewChat, onSelect, onDelete, onClose } = props;
+  const { onReloadList, onSignOut } = props;
   const [confirmingId, setConfirmingId] = useState<ConversationId | null>(null);
   const groups = groupConversations(conversations);
 
@@ -66,7 +72,21 @@ export function Sidebar(props: SidebarProps) {
       </button>
 
       <nav className="history" aria-label="Conversation history">
-        {groups.length === 0 && <p className="history__empty">Your conversations will appear here.</p>}
+        {listStatus === "error" && (
+          <div className="history__status" role="alert">
+            <p>Couldn't load your conversations.</p>
+            <button type="button" className="text-button text-button--with-icon" onClick={onReloadList}>
+              <RetryIcon />
+              Try again
+            </button>
+          </div>
+        )}
+        {listStatus === "loading" && groups.length === 0 && (
+          <p className="history__empty history__empty--loading" role="status">Loading conversations…</p>
+        )}
+        {listStatus === "ready" && groups.length === 0 && (
+          <p className="history__empty">Your conversations will appear here.</p>
+        )}
         {groups.map((group) => (
           <section key={group.label} className="history__group">
             <h2 className="history__label">{group.label}</h2>
@@ -136,6 +156,11 @@ export function Sidebar(props: SidebarProps) {
           <span className="account__name">{customer.name}</span>
           <span className="account__email">{customer.email}</span>
         </span>
+        {onSignOut && (
+          <button type="button" className="icon-button icon-button--small account__signout" onClick={onSignOut} aria-label="Sign out" title="Sign out">
+            <SignOutIcon />
+          </button>
+        )}
       </footer>
     </aside>
   );

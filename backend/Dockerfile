@@ -11,6 +11,10 @@ FROM python:3.12-slim AS runtime
 RUN useradd --create-home --uid 10001 app
 WORKDIR /app
 COPY --from=builder /app/.venv /app/.venv
+# Bake the local embedding model into the image: containers never download it at runtime.
+ENV FASTEMBED_CACHE_PATH=/app/.cache/fastembed
+RUN /app/.venv/bin/python -c "from fastembed import TextEmbedding; TextEmbedding('BAAI/bge-small-en-v1.5')" \
+ && chown -R app:app /app/.cache
 COPY backend/app ./app
 COPY backend/alembic ./alembic
 COPY backend/alembic.ini ./

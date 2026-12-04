@@ -2,10 +2,12 @@
 
     python -m scripts.chat --order ORD-100001 --email jordan.lee@example.com
     python -m scripts.chat --base-url http://localhost:8100 --order ORD-100010 --email sofia.ramirez@example.com
+    python -m scripts.chat --order ORD-100001 --email jordan.lee@example.com --model gpt-6.2-sol
 
 Signs in with order number + checkout email (ACCT-001), then chats. When the agent proposes an action
 you are asked to confirm it, which calls the confirm/decline endpoints. Type 'trace' to print the
-last run's execution steps, 'quit' to exit.
+last run's execution steps, 'models' to list the models you can choose, 'model <id>' to switch,
+'quit' to exit.
 """
 
 from __future__ import annotations
@@ -24,6 +26,7 @@ def main() -> int:
     ap.add_argument("--order", required=True)
     ap.add_argument("--email", required=True)
     ap.add_argument("--session", default=None)
+    ap.add_argument("--model", default=None, help="catalog model id (default: the server's default model)")
     args = ap.parse_args()
 
     api = httpx.Client(base_url=args.base_url.rstrip("/") + "/api/v1", timeout=180)
@@ -34,7 +37,9 @@ def main() -> int:
     auth = {"Authorization": f"Bearer {r.json()['access_token']}"}
     customer = r.json()["customer_id"]
     session = args.session or f"CLI{uuid.uuid4().hex[:12]}"
-    print(f"Signed in as {customer}. Session {session}. Type 'quit' to exit, 'trace' for the last run.\n")
+    model = args.model
+    print(f"Signed in as {customer}. Session {session}. Model {model or '(default)'}. "
+          "Type 'quit' to exit, 'trace' for the last run, 'models' to list models.\n")
     last_run = None
 
     def show(d: dict) -> None:
@@ -42,6 +47,8 @@ def main() -> int:
         last_run = d["run_id"]
         print(f"\nassistant> {d['reply']}\n")
         meta = []
+        if d.get("model"):
+            meta.append(f"model={d['model']} iterations={d.get('iterations')} stop={d.get('stop_reason')}")
         if d.get("intent"):
             meta.append(f"intent={d['intent']['name']}")
         if d.get("tools_used"):
@@ -60,12 +67,23 @@ def main() -> int:
             continue
         if text in ("quit", "exit"):
             return 0
+        if text == "models":
+            for m in api.get("/agent/models", headers=auth).json():
+                print(f"  {m['id']:<20} {m['label']:<20} {m['provider']}{'  (default)' if m['default'] else ''}")
+            continue
+        if text.startswith("model "):
+            model = text.split(maxsplit=1)[1].strip()
+            print(f"  model set to {model}")
+            continue
         if text == "trace" and last_run:
             steps = api.get(f"/agent/runs/{last_run}/steps", headers=auth).json()
             for s in steps:
                 print(f"  {s['seq']:>2} {s['step_type']:<13} {s['name']:<28} {s['status']:<8} {s['summary'] or ''}")
             continue
-        r = api.post("/agent/chat", headers=auth, json={"customer_id": customer, "session_id": session, "message": text})
+        body = {"customer_id": customer, "session_id": session, "message": text}
+        if model:
+            body["model"] = model
+        r = api.post("/agent/chat", headers=auth, json=body)
         if r.status_code != 200:
             print("error:", json.dumps(r.json().get("error"), indent=2))
             continue

@@ -1,14 +1,15 @@
-"""Contract tests: KB <-> config parity, KB retrieval quality, tool registry <-> API routes."""
+"""Contract tests: KB <-> config parity, KB retrieval quality, tool registry <-> API routes and provider limits."""
 
 from __future__ import annotations
 
+import json
 import re
 
 import pytest
 import yaml
 
 from app.agent.actions import ACTION_HTTP
-from app.agent.tools.registry import TOOLS, anthropic_tools
+from app.agent.tools.registry import TOOLS, tool_definitions
 from app.kb.knowledge_base import KnowledgeBase
 from app.main import create_app
 from tests.conftest import ROOT, make_settings
@@ -43,8 +44,11 @@ def test_refund_window_and_delay_tiers_match_kb(kb):
     assert "$5" in delay and "$15" in delay and "3–5 days" in delay
 
 
-def test_placeholders_are_filled_and_eval_file_is_not_indexed(kb):
-    assert all("{{STORE_NAME}}" not in a.body for a in kb.articles.values())
+def test_placeholders_are_filled_and_eval_file_is_not_indexed():
+    from app.main import _placeholders
+
+    kb = KnowledgeBase(ROOT / "_KB", _placeholders(make_settings())).load()
+    assert not [a.policy_id for a in kb.articles.values() if "{{" in a.body]  # every placeholder has a setting
     assert "EVAL-001" not in kb.articles
     assert kb.get("LEGAL-001").agent_reference_only
 
@@ -82,9 +86,13 @@ def _walk(node, path="$"):
 
 
 def test_tool_schemas_are_strict_compatible():
-    forbidden = {"minimum", "maximum", "minLength", "maxLength", "pattern", "$ref", "$defs", "default"}
-    for tool in anthropic_tools(strict=True):
-        assert tool["strict"] is True and tool["description"]
+    """Strict mode on Anthropic and OpenAI: no oneOf/not, no length/number constraints, every object
+    closed with all properties required."""
+    forbidden = {"minimum", "maximum", "minLength", "maxLength", "pattern", "$ref", "$defs", "default", "oneOf",
+                 "not", "allOf"}
+    for tool in tool_definitions():
+        assert tool["description"] and set(tool) == {"name", "description", "input_schema"}
+        assert tool["input_schema"]["type"] == "object" and "anyOf" not in tool["input_schema"]  # no root union
         for path, node in _walk(tool["input_schema"]):
             assert not forbidden & set(node), (tool["name"], path)
             if node.get("type") == "object":
@@ -92,23 +100,89 @@ def test_tool_schemas_are_strict_compatible():
                 assert sorted(node["required"]) == sorted(node.get("properties", {})), (tool["name"], path)
 
 
+def _unions(node) -> int:
+    if isinstance(node, dict):
+        return ("anyOf" in node or isinstance(node.get("type"), list)) + sum(_unions(v) for v in node.values())
+    return sum(_unions(v) for v in node) if isinstance(node, list) else 0
+
+
+def test_catalog_respects_documented_claude_strict_limits():
+    """Anthropic: at most 20 strict tools, 16 union-typed (nullable) parameters and 24 optional
+    parameters per request (docs/AGENT_DESIGN.md §1.1). The old 28-tool catalog broke the first."""
+    tools = tool_definitions()
+    assert len(tools) == 13 <= 20
+    assert _unions([t["input_schema"] for t in tools]) <= 16
+    optional = sum(len(set(n.get("properties", {})) - set(n.get("required", [])))
+                   for t in tools for _, n in _walk(t["input_schema"]) if n.get("type") == "object")
+    assert optional == 0 <= 24
+
+
 def test_tool_list_is_deterministic_for_prompt_caching():
-    assert anthropic_tools(True) == anthropic_tools(True)
+    assert tool_definitions() == tool_definitions()
     assert len({t.name for t in TOOLS}) == len(TOOLS)
 
 
-def test_every_tool_maps_to_a_real_route_with_the_right_method():
+def test_published_tool_inventory_matches_the_registry():
+    """docs/AGENT_TOOL_INVENTORY.json is what every model call carries; regenerate it on change:
+    python -c "import json; from app.agent.tools.registry import tool_definitions as t; print(json.dumps(t(), indent=2))"
+    """
+    published = json.loads((ROOT / "docs" / "AGENT_TOOL_INVENTORY.json").read_text())
+    assert published == tool_definitions()
+
+
+def test_every_tool_route_is_a_real_route_with_the_right_method():
     spec = create_app(make_settings()).openapi()  # the published contract
     routes = {(m.upper(), re.sub(r"{[^}]+}", "{}", path)) for path, ops in spec["paths"].items() for m in ops}
     for t in TOOLS:
-        if t.kind == "proposal":
-            continue
-        assert (t.method, re.sub(r"{[^}]+}", "{}", t.path)) in routes, t.name
+        for method, path in t.routes:
+            assert (method, re.sub(r"{[^}]+}", "{}", path)) in routes, (t.name, method, path)
     for path, _scope in ACTION_HTTP.values():
         assert ("POST", re.sub(r"{[^}]+}", "{}", path)) in routes, path
 
 
+def test_plans_only_call_declared_routes():
+    from app.agent.tools import registry as R
+
+    samples = {
+        "find_orders": [R.FindOrdersArgs(status="delivered", placed_from="2026-11-01")],
+        "get_order": [R.GetOrderArgs(order_number="ORD-100001", include=["tracking", "after_sales", "payment",
+                                                                          "invoice"])],
+        "check_eligibility": [R.CheckEligibilityArgs(order_number="ORD-100001", action=a, reason="change_of_mind")
+                              for a in ("refund", "return", "cancel", "delay_credit")],
+        "create_ticket": [R.CreateTicketArgs(category="damaged", subject="Broken", description="It broke",
+                                             claim_type="damaged")],
+        "escalate_to_human": [R.EscalateArgs(reason="legal threat (ESC-004)", summary="Customer threatens to sue.", category="other")],
+        "get_account": [R.NoArgs()],
+        "get_tickets": [R.GetTicketsArgs(), R.GetTicketsArgs(ticket_number="TKT-1001")],
+        "search_products": [R.SearchProductsArgs(query="lamp"), R.SearchProductsArgs(sku="LAMP-1")],
+        "search_policies": [R.SearchPoliciesArgs(query="refund window"),
+                            R.SearchPoliciesArgs(query="refund rule", policy_id="REF-001")],
+    }
+    for name, arg_list in samples.items():
+        spec = R.TOOLS_BY_NAME[name]
+        for args in arg_list:
+            for call in spec.plan(args.model_dump()):
+                assert (call.method, call.path) in spec.routes, (name, call)
+
+
+def test_audited_reads_are_opt_in():
+    from app.agent.tools.registry import TOOLS_BY_NAME, GetOrderArgs
+
+    paths = {c.path for c in TOOLS_BY_NAME["get_order"].plan(GetOrderArgs(order_number="ORD-1001").model_dump())}
+    assert not any(p.endswith(("/payment", "/invoice")) for p in paths)
+
+
+def test_eligibility_requires_a_reason_for_refund_and_return():
+    from pydantic import ValidationError
+
+    from app.agent.tools.registry import CheckEligibilityArgs
+
+    with pytest.raises(ValidationError):
+        CheckEligibilityArgs(order_number="ORD-100001", action="refund")
+    assert CheckEligibilityArgs(order_number="ORD-100001", action="cancel").reason == "not_applicable"
+
+
 def test_proposals_have_no_direct_http_route():
-    """The LLM can't reach a write endpoint directly: writes only run from the confirmation path."""
-    assert all(t.path == "" for t in TOOLS if t.kind == "proposal")
-    assert all(t.method == "GET" for t in TOOLS if t.kind == "read")
+    """The model can't reach a write endpoint directly: writes only run from the confirmation path."""
+    assert all(not t.routes and t.plan is None for t in TOOLS if t.kind == "proposal")
+    assert all(m == "GET" for t in TOOLS if t.kind in ("read", "retrieval") for m, _ in t.routes)

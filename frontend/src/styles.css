@@ -716,6 +716,115 @@ ul {
   }
 }
 
+/* ---------- Sign in ---------- */
+.signin {
+  display: grid;
+  place-items: start center;
+  min-height: 100%;
+  padding: clamp(48px, 16vh, 152px) 24px 48px;
+  background: var(--ground);
+}
+.signin__card {
+  display: grid;
+  gap: 16px;
+  width: 100%;
+  max-width: 24rem;
+}
+.signin__title {
+  font-size: var(--text-xl);
+  font-weight: 600;
+  line-height: 1.2;
+  letter-spacing: -0.02em;
+}
+.signin__lede {
+  margin-top: -8px;
+  color: var(--ink-2);
+  text-wrap: pretty;
+}
+.signin__notice {
+  padding: 10px 14px;
+  border-radius: var(--radius);
+  background: var(--accent-soft);
+  font-size: var(--text-sm);
+  color: var(--ink);
+}
+.signin__error {
+  padding: 10px 14px;
+  border-radius: var(--radius);
+  background: var(--danger-soft);
+  font-size: var(--text-sm);
+  color: var(--danger);
+}
+.signin__submit {
+  height: 44px;
+  margin-top: 4px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--accent);
+  font-weight: 500;
+  color: oklch(100% 0 0);
+  transition: background-color 150ms;
+}
+.signin__submit:hover:not(:disabled) {
+  background: var(--accent-hover);
+}
+.signin__submit:disabled {
+  background: var(--hover);
+  color: var(--ink-3);
+  cursor: default;
+}
+
+.field {
+  display: grid;
+  gap: 6px;
+}
+.field__label {
+  font-size: var(--text-sm);
+  font-weight: 500;
+}
+.field__input {
+  height: 44px;
+  padding: 0 14px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius);
+  background: var(--ground);
+  font: inherit;
+  color: var(--ink);
+  outline: none;
+  transition: border-color 150ms, box-shadow 150ms;
+}
+.field__input::placeholder {
+  color: var(--ink-3);
+}
+.field__input:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+.field__input[aria-invalid="true"] {
+  border-color: var(--danger);
+}
+
+.account__signout {
+  margin-left: auto;
+  flex: none;
+}
+
+.history__status {
+  display: grid;
+  justify-items: start;
+  gap: 8px;
+  padding: 8px 10px;
+  font-size: var(--text-sm);
+  color: var(--danger);
+}
+
+.transcript__notice {
+  margin-top: 24px;
+}
+.transcript__loading {
+  margin-top: 32px;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

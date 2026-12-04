@@ -45,11 +45,14 @@ class KbSearchHit(ApiModel):
     text: str
     score: float
     agent_reference_only: bool = Field(description="Internal guidance: never quote verbatim to customers")
+    summary: str | None = Field(default=None, description="The article's Summary, when this hit is another section")
 
 
 class KbSearchOut(ApiModel):
     query: str
+    mode: str = Field(description="hybrid | bm25 | bm25_fallback | bm25_not_ingested | no_match")
     results: list[KbSearchHit]
+    note: str | None = None
 
 
 class KbArticleOut(ApiModel):
@@ -67,3 +70,12 @@ class KbArticleSummary(ApiModel):
     policy_id: str
     title: str
     category: str
+
+
+class MeOut(ApiModel):
+    """The signed-in customer, for the frontend's account panel."""
+
+    customer_id: str
+    first_name: str
+    last_name: str
+    email: str

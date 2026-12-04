@@ -1,21 +1,86 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { clearSession, loadSession, msUntilExpiry, type AuthSession } from "./api/authClient";
+import type { ChatClient } from "./api/chatClient";
+import { HttpChatClient } from "./api/httpChatClient";
 import { MockChatClient } from "./api/mockChatClient";
 import { MOCK_CUSTOMER } from "./api/mockData";
 import { ChatWindow } from "./components/ChatWindow";
 import { ComposeIcon, SidebarIcon } from "./components/Icons";
 import { PromptBar, type PromptBarHandle } from "./components/PromptBar";
 import { Sidebar } from "./components/Sidebar";
+import { SignIn } from "./components/SignIn";
 import { useChat } from "./state/useChat";
-import type { ConversationId } from "./types";
+import type { ConversationId, Customer } from "./types";
 
-// Phase 2 swaps this for the HTTP client; nothing else in the UI changes.
-const client = new MockChatClient();
-const customer = MOCK_CUSTOMER;
+/** VITE_USE_MOCK=true: the Phase 1 in-browser demo, with no backend and no sign-in. */
+const USE_MOCK = import.meta.env.VITE_USE_MOCK === "true";
+const SESSION_ENDED = "Your session has ended. Please sign in again.";
 
 const NARROW_QUERY = "(max-width: 767px)";
 const isNarrow = () => window.matchMedia(NARROW_QUERY).matches;
 
 export default function App() {
+  return USE_MOCK ? <MockApp /> : <AuthenticatedApp />;
+}
+
+function MockApp() {
+  const client = useMemo(() => new MockChatClient(), []);
+  return <ChatApp client={client} customer={MOCK_CUSTOMER} note="Simulated replies. Nothing here changes a real order." />;
+}
+
+/** Shows sign-in until the customer has a valid token, then the chat against the backend. */
+function AuthenticatedApp() {
+  const [session, setSession] = useState<AuthSession | null>(loadSession);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  const signOut = useCallback((reason: string | null = null) => {
+    clearSession();
+    setSession(null);
+    setNotice(reason);
+  }, []);
+
+  const client = useMemo(
+    () => (session ? new HttpChatClient(session.token, () => signOut(SESSION_ENDED)) : null),
+    [session, signOut],
+  );
+
+  // End the session just before the token expires instead of failing the next request.
+  useEffect(() => {
+    if (!session) return;
+    const timer = window.setTimeout(() => signOut(SESSION_ENDED), msUntilExpiry(session));
+    return () => window.clearTimeout(timer);
+  }, [session, signOut]);
+
+  if (!session || !client) {
+    return (
+      <SignIn
+        notice={notice}
+        onSignedIn={(s) => {
+          setNotice(null);
+          setSession(s);
+        }}
+      />
+    );
+  }
+  return (
+    <ChatApp
+      key={session.token}
+      client={client}
+      customer={session.customer}
+      onSignOut={() => signOut()}
+      note="Answers come from an AI assistant. It always asks before it changes an order."
+    />
+  );
+}
+
+interface ChatAppProps {
+  client: ChatClient;
+  customer: Customer;
+  note: string;
+  onSignOut?: () => void;
+}
+
+function ChatApp({ client, customer, note, onSignOut }: ChatAppProps) {
   const chat = useChat(client, customer);
   const [sidebarOpen, setSidebarOpen] = useState(() => !isNarrow());
   const prompt = useRef<PromptBarHandle>(null);
@@ -70,10 +135,13 @@ export default function App() {
         conversations={chat.conversations}
         activeConversationId={active?.conversationId ?? null}
         customer={customer}
+        listStatus={chat.listStatus}
         onNewChat={newChat}
         onSelect={select}
-        onDelete={chat.deleteConversation}
+        onDelete={(id) => void chat.deleteConversation(id)}
         onClose={() => setSidebarOpen(false)}
+        onReloadList={() => void chat.reloadConversations()}
+        onSignOut={onSignOut}
       />
       <div className="scrim" aria-hidden="true" onClick={() => setSidebarOpen(false)} />
 
@@ -96,12 +164,19 @@ export default function App() {
           conversation={active}
           customerFirstName={customer.name.split(" ")[0]}
           onRetry={retry}
+          onRetryLoad={chat.retryLoad}
           onAsk={chat.sendMessage}
         />
 
         <div className="composer">
-          <PromptBar ref={prompt} isReplying={chat.isReplying} onSend={chat.sendMessage} onStop={stop} />
-          <p className="composer__note">Simulated replies. Nothing here changes a real order.</p>
+          <PromptBar
+            ref={prompt}
+            isReplying={chat.isReplying}
+            canSubmit={!active?.needsTurns}
+            onSend={chat.sendMessage}
+            onStop={stop}
+          />
+          <p className="composer__note">{note}</p>
         </div>
       </main>
     </div>

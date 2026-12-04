@@ -79,3 +79,10 @@ export const CloseIcon = () => (
     <path d="m5.5 5.5 9 9M14.5 5.5l-9 9" />
   </Icon>
 );
+
+export const SignOutIcon = () => (
+  <Icon>
+    <path d="M8 16.25H5.25a1.5 1.5 0 0 1-1.5-1.5v-9.5a1.5 1.5 0 0 1 1.5-1.5H8" />
+    <path d="m12.5 13.5 3.5-3.5-3.5-3.5M16 10H8" />
+  </Icon>
+);

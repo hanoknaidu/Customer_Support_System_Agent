@@ -26,13 +26,16 @@ from app.core.middleware import RequestContextMiddleware
 from app.core.rate_limit import build_rate_limiter
 from app.core.security import TokenService
 from app.db.session import build_engine, build_session_factory
+from app.kb.embeddings import Embedder, build_embedder
 from app.kb.knowledge_base import KnowledgeBase
+from app.kb.retriever import HybridRetriever
 
 log = get_logger(__name__)
 
 TAGS = [
-    {"name": "Agentic APIs", "description": "Frontend-facing. Chat with the agent, confirm actions, inspect "
-                                           "sessions, runs, steps, tool invocations and health."},
+    {"name": "Agentic APIs", "description": "Frontend-facing. Manage conversations (sessions), chat with the "
+                                           "agent (JSON or SSE stream), confirm actions, inspect runs, steps, "
+                                           "tool invocations and health."},
     {"name": "Tool APIs: Customers", "description": "Called by the agent (delegated token) or staff."},
     {"name": "Tool APIs: Orders", "description": "Order, fulfillment, payment, eligibility (GET, read-only) and "
                                                 "transactional POSTs (idempotent, re-validated, audited)."},
@@ -45,10 +48,11 @@ TAGS = [
 def _placeholders(s: Settings) -> dict[str, str]:
     return {"STORE_NAME": s.store_name, "SUPPORT_EMAIL": s.support_email, "SUPPORT_PHONE": s.support_phone,
             "SUPPORT_HOURS": s.support_hours, "RETURNS_PORTAL_URL": s.returns_portal_url,
-            "WEBSITE_URL": s.website_url, "SLA": s.support_sla}
+            "WEBSITE_URL": s.website_url, "SLA": s.support_sla, "FREE_SHIPPING_THRESHOLD": s.free_shipping_threshold}
 
 
-def create_app(settings: Settings | None = None, *, llm: LLMClient | None = None) -> FastAPI:
+def create_app(settings: Settings | None = None, *, llm: LLMClient | None = None,
+               embedder: Embedder | None = None) -> FastAPI:
     settings = settings or get_settings()
     configure_logging(settings.log_level, settings.log_json)
 
@@ -60,15 +64,19 @@ def create_app(settings: Settings | None = None, *, llm: LLMClient | None = None
         tokens = TokenService(settings)
         limiter = build_rate_limiter(settings.redis_url)
         model = llm or build_llm(settings)
+        emb = embedder if embedder is not None else build_embedder(settings)
+        retriever = HybridRetriever(kb, settings, embedder=emb, session_factory=session_factory)
         http, in_process = build_tool_http_client(settings, app)
         tool_client = ToolApiClient(http, settings, in_process=in_process)
         agent = AgentService(session_factory=session_factory, settings=settings, llm=model, tool_client=tool_client,
                              tokens=tokens, graph=build_graph())
         app.state.container = Container(settings=settings, engine=engine, session_factory=session_factory,
                                         tokens=tokens, rate_limiter=limiter, kb=kb, llm=model,
-                                        tool_client=tool_client, agent=agent)
-        log.info("startup", environment=settings.environment, llm=settings.llm_provider, model=settings.llm_model,
-                 tool_api=settings.tool_api_base_url or "in-process")
+                                        tool_client=tool_client, agent=agent, retriever=retriever, embedder=emb)
+        default = model.default_model()
+        log.info("startup", environment=settings.environment, llm=settings.llm_provider,
+                 models=[m.id for m in model.models()], default_model=default.id if default else None,
+                 embeddings=emb.model_name if emb else "none", tool_api=settings.tool_api_base_url or "in-process")
         try:
             yield
         finally:
@@ -88,8 +96,9 @@ def create_app(settings: Settings | None = None, *, llm: LLMClient | None = None
     app.add_middleware(RequestContextMiddleware)
     if settings.cors_allow_origins:
         app.add_middleware(CORSMiddleware, allow_origins=settings.cors_allow_origins, allow_credentials=False,
-                           allow_methods=["GET", "POST"], allow_headers=["Authorization", "Content-Type",
-                                                                         "Idempotency-Key", "X-Request-ID"])
+                           allow_methods=["GET", "POST", "DELETE"], allow_headers=["Authorization", "Content-Type",
+                                                                         "Idempotency-Key", "X-Request-ID"],
+                           expose_headers=["X-Request-ID", "Retry-After"])
 
     v1 = APIRouter(prefix="/api/v1")
     v1.include_router(auth_api.router)

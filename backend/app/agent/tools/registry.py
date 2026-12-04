@@ -1,13 +1,18 @@
-"""Tool registry: the complete, typed catalog of capabilities exposed to the agent.
+"""Tool registry: the 13 tools the agent sees (12 API tools + 1 retrieval tool).
 
-Three kinds of tool:
-* ``read``            — GET on a Tool API. Safe, idempotent, retried on transient failure.
-* ``write_low_risk``  — opens a support ticket / escalation. No money moves; no confirmation needed.
-* ``proposal``        — a transactional action (refund, return, cancellation, credit). The agent
-                        layer runs the eligibility check and records a *pending action*; nothing is
-                        executed until the customer explicitly confirms (see ``app/agent/actions.py``).
+See docs/AGENT_DESIGN.md §6. Each tool is one flat, strict schema that works on every provider
+(no ``oneOf``; nullable fields kept under Anthropic's 16-union limit). One tool may fan out to
+several existing Tool APIs; no REST endpoint changed.
 
-The LLM never passes a customer id: ``{me}`` in a path is bound to the authenticated customer.
+Kinds:
+* ``read``            GET on Tool APIs. Safe, idempotent, retried on transient failure.
+* ``retrieval``       ``search_policies``: hybrid vector + BM25 search over the policy KB.
+* ``write_low_risk``  opens a ticket / escalation. No money moves; no confirmation needed.
+* ``proposal``        refund, return, cancellation, credit. Runs the eligibility check and records a
+                      *pending action*; nothing executes until the customer confirms
+                      (``app/agent/actions.py``).
+
+The model never passes a customer id: ``{me}`` in a path is bound to the authenticated customer.
 """
 
 from __future__ import annotations
@@ -17,114 +22,292 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app.domain import enums as E
 
-ToolKind = Literal["read", "write_low_risk", "proposal"]
+ToolKind = Literal["read", "retrieval", "write_low_risk", "proposal"]
 _UNSUPPORTED_SCHEMA_KEYS = {"minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf",
                             "minLength", "maxLength", "pattern", "minItems", "maxItems", "uniqueItems",
                             "title", "default", "examples"}
 
-OrderNo = Field(description="Order number, e.g. ORD-100001. Use list_customer_orders if unknown.",
-                pattern=r"^ORD-\d{4,12}$")
-RefundReasonEnum = Literal["change_of_mind", "wrong_size", "defective", "damaged", "wrong_item", "missing_item",
-                           "not_as_described", "other"]
+ORDER_NO = r"^ORD-\d{4,12}$"
+POLICY_ID = r"^[A-Z]{2,6}-\d{3}$"
+Reason = Literal["change_of_mind", "wrong_size", "defective", "damaged", "wrong_item", "missing_item",
+                 "not_as_described", "other"]
+Category = Literal["refunds", "returns", "shipping", "delays", "damaged", "payments", "account", "warranty",
+                   "promotions", "order_management", "other"]
+KbCategory = Literal["any", "refunds", "returns", "damaged-or-wrong-items", "shipping-and-delivery",
+                     "delays-and-compensation", "order-management", "payments-and-billing", "account-and-privacy",
+                     "warranty", "product-specific-rules", "store-credit-and-promotions", "escalation",
+                     "contact-and-hours"]
+
+
+def _order() -> Any:
+    return Field(description="Order number, e.g. ORD-100001.", pattern=ORDER_NO)
+
+
+def _order_or_null() -> Any:
+    return Field(default=None, description="Related order, or null.", pattern=ORDER_NO)
+
+
+def _policy_or_null() -> Any:
+    return Field(default=None, description="Governing policy id, or null.", pattern=POLICY_ID)
 
 
 class _Args(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
-class NoArgs(_Args):
-    pass
+class FindOrdersArgs(_Args):
+    status: Literal["any", "pending", "processing", "shipped", "out_for_delivery", "delivered", "cancelled",
+                    "returned", "exception"] = "any"
+    placed_from: str | None = Field(default=None, description="YYYY-MM-DD or null.", pattern=r"^\d{4}-\d{2}-\d{2}$")
+    placed_to: str | None = Field(default=None, description="YYYY-MM-DD or null.", pattern=r"^\d{4}-\d{2}-\d{2}$")
+    page: int = Field(default=1, description="1 for the newest 10 orders.", ge=1, le=50)
 
 
-class OrderArgs(_Args):
-    order_number: str = OrderNo
+class GetOrderArgs(_Args):
+    order_number: str = _order()
+    include: list[Literal["tracking", "after_sales", "payment", "invoice"]] = Field(
+        default_factory=list, description="Extra sections; [] for none. payment and invoice are audited: "
+                                          "request only when the customer asks about them.")
 
 
-class OrderReasonArgs(_Args):
-    order_number: str = OrderNo
-    reason: RefundReasonEnum = Field(description="The customer's reason. Use change_of_mind unless they say it "
-                                                 "arrived damaged/defective/wrong/missing.")
+class CheckEligibilityArgs(_Args):
+    order_number: str = _order()
+    action: Literal["refund", "return", "cancel", "delay_credit"]
+    reason: Literal["change_of_mind", "wrong_size", "defective", "damaged", "wrong_item", "missing_item",
+                    "not_as_described", "other", "not_applicable"] = Field(
+        default="not_applicable", description="Customer's reason. change_of_mind unless they report a fault; "
+                                              "not_applicable for cancel and delay_credit.")
 
-
-class KbSearchArgs(_Args):
-    query: str = Field(description="Natural-language search over store policies, e.g. 'refund window 30 days'.",
-                       min_length=2, max_length=300)
-    category: Literal["refunds", "returns", "damaged-or-wrong-items", "shipping-and-delivery",
-                      "delays-and-compensation", "order-management", "payments-and-billing", "account-and-privacy",
-                      "warranty", "product-specific-rules", "store-credit-and-promotions", "escalation",
-                      "contact-and-hours"] | None = Field(default=None, description="Optional category filter.")
-
-
-class PolicyArgs(_Args):
-    policy_id: str = Field(description="Policy id such as REF-001 or DMG-002.", pattern=r"^[A-Z]{2,6}-\d{3}$")
-
-
-class ListOrdersArgs(_Args):
-    status: Literal["pending", "processing", "shipped", "out_for_delivery", "delivered", "cancelled", "returned",
-                    "exception"] | None = Field(default=None, description="Optional status filter.")
-    page: int | None = Field(default=None, description="Page number (10 orders per page, newest first).", ge=1, le=50)
-
-
-class ProductSearchArgs(_Args):
-    query: str | None = Field(default=None, description="Words to match in product title, brand or SKU.", max_length=100)
-    category: str | None = Field(default=None, description="Category slug, e.g. laptops, fragrances, furniture.", max_length=60)
-
-
-class ProductArgs(_Args):
-    sku: str = Field(description="Product SKU, e.g. LAPTOP-14.", max_length=64)
-
-
-class TicketArgs(_Args):
-    category: Literal["refunds", "returns", "shipping", "delays", "damaged", "payments", "account", "warranty",
-                      "promotions", "order_management", "other"]
-    subject: str = Field(description="Short subject line.", min_length=3, max_length=200)
-    description: str = Field(description="What happened and what the customer wants, in their words (no card data).",
-                             min_length=3, max_length=2000)
-    order_number: str | None = Field(default=None, description="Related order, if any.", pattern=r"^ORD-\d{4,12}$")
-    claim_type: Literal["damaged", "defective", "wrong_item", "missing_item", "missing_part"] | None = Field(
-        default=None, description="Set to open a damaged/wrong/missing claim (photos are then requested, DMG-005).")
-    order_item_id: int | None = Field(default=None, description="The affected order line (from get_order_items), for claims.")
-    policy_id: str | None = Field(default=None, description="Governing policy id, e.g. DMG-002.", pattern=r"^[A-Z]{2,6}-\d{3}$")
-
-
-class EscalateArgs(_Args):
-    reason: str = Field(description="Why a human is needed, citing the trigger (e.g. 'legal threat (ESC-004)').",
-                        min_length=3, max_length=500)
-    summary: str = Field(description="ESC-002 handoff: issue, what was checked, what the customer wants.",
-                         min_length=3, max_length=2000)
-    category: Literal["refunds", "returns", "shipping", "delays", "damaged", "payments", "account", "warranty",
-                      "promotions", "order_management", "other"]
-    order_number: str | None = Field(default=None, description="Related order, if any.", pattern=r"^ORD-\d{4,12}$")
-    priority: Literal["normal", "high", "urgent"] | None = Field(default=None, description="urgent for safety/legal/fraud.")
-    policy_id: str | None = Field(default=None, description="Escalation policy id, e.g. ESC-004.", pattern=r"^[A-Z]{2,6}-\d{3}$")
+    @model_validator(mode="after")
+    def _reason_needed(self) -> CheckEligibilityArgs:
+        if self.action in ("refund", "return") and self.reason == "not_applicable":
+            raise ValueError("reason is required for refund and return checks")
+        return self
 
 
 class ProposeRefundArgs(_Args):
-    order_number: str = OrderNo
-    reason: RefundReasonEnum = Field(description="Why the customer wants the refund.")
+    order_number: str = _order()
+    reason: Reason
 
 
 class ReturnLine(_Args):
-    order_item_id: int = Field(description="order_item_id from get_order_items / check_return_eligibility.")
+    order_item_id: int = Field(description="order_item_id from get_order or check_eligibility.")
     quantity: int = Field(description="How many units to return.", ge=1, le=100)
     condition: Literal["new", "opened"] = Field(description="Item condition as stated by the customer.")
 
 
 class ProposeReturnArgs(_Args):
-    order_number: str = OrderNo
-    reason: RefundReasonEnum
-    resolution: Literal["refund", "exchange", "store_credit"] = Field(description="What the customer wants.")
-    items: list[ReturnLine] | None = Field(default=None, description="Specific lines; null returns every returnable line.")
+    order_number: str = _order()
+    reason: Reason
+    resolution: Literal["refund", "exchange", "store_credit"]
+    items: list[ReturnLine] = Field(default_factory=list, description="Lines to return; [] for every returnable line.")
 
 
-class ProposeCancelArgs(_Args):
-    order_number: str = OrderNo
-    reason: str = Field(description="Customer's reason for cancelling.", min_length=3, max_length=300)
-    delay_related: bool = Field(description="True if they cancel because the order is late (DELAY-003).")
+class ProposeCancellationArgs(_Args):
+    order_number: str = _order()
+    reason: str = Field(description="Customer's reason.", min_length=3, max_length=300)
+    delay_related: bool = Field(default=False, description="True if cancelling because the order is late.")
+
+
+class OrderOnlyArgs(_Args):
+    order_number: str = _order()
+
+
+class CreateTicketArgs(_Args):
+    category: Category
+    subject: str = Field(min_length=3, max_length=200)
+    description: str = Field(description="What happened and what the customer wants. No card data.",
+                             min_length=3, max_length=2000)
+    order_number: str | None = _order_or_null()
+    claim_type: Literal["none", "damaged", "defective", "wrong_item", "missing_item", "missing_part"] = Field(
+        default="none", description="Set for item claims; photos are then requested.")
+    order_item_id: int | None = Field(default=None, description="Affected line from get_order, or null.")
+    policy_id: str | None = _policy_or_null()
+
+
+class EscalateArgs(_Args):
+    reason: str = Field(description="Trigger, with its policy id.", min_length=3, max_length=500)
+    summary: str = Field(description="Handoff: issue, checks made, outcome wanted.", min_length=3, max_length=2000)
+    category: Category
+    order_number: str | None = _order_or_null()
+    priority: Literal["normal", "high", "urgent"] = Field(default="high",
+                                                          description="urgent for safety, threats or fraud.")
+    policy_id: str | None = _policy_or_null()
+
+
+class NoArgs(_Args):
+    pass
+
+
+class GetTicketsArgs(_Args):
+    ticket_number: str | None = Field(default=None, description="One ticket, e.g. TKT-1001; null lists all.",
+                                      pattern=r"^TKT-\d{3,12}$")
+
+
+class SearchProductsArgs(_Args):
+    query: str | None = Field(default=None, description="Title, brand or SKU words, or null.", max_length=100)
+    sku: str | None = Field(default=None, description="Exact SKU for full details, or null.",
+                            pattern=r"^[A-Za-z0-9_-]{1,64}$")
+    category: str | None = Field(default=None, description="Category slug, or null.", max_length=60)
+    in_stock_only: bool = False
+
+
+class SearchPoliciesArgs(_Args):
+    query: str = Field(description="The policy question in natural language, restated so it stands alone.",
+                       min_length=2, max_length=300)
+    policy_id: str | None = Field(default=None, description="Set only to read one full article, e.g. REF-001; "
+                                                            "otherwise null.", pattern=POLICY_ID)
+    category: KbCategory = "any"
+
+
+# ------------------------------------------------------------------------------ HTTP plans ---
+
+
+@dataclass(frozen=True)
+class HttpCall:
+    """One Tool API request. ``section`` names it in a fan-out result ('' = the whole result)."""
+
+    section: str
+    method: str
+    path: str
+    query: dict[str, Any] = field(default_factory=dict)
+    path_params: dict[str, Any] = field(default_factory=dict)
+    body: dict[str, Any] | None = None
+
+
+ME = "/api/v1/customers/{me}"
+ORD = "/api/v1/orders/{order_number}"
+TICKETS = "/api/v1/support-tickets"
+
+
+def _o(a: dict) -> dict:
+    return {"order_number": a["order_number"]}
+
+
+def _plan_find_orders(a: dict) -> list[HttpCall]:
+    q: dict[str, Any] = {"page": a["page"], "page_size": 10}
+    if a["status"] != "any":
+        q["status"] = a["status"]
+    for k in ("placed_from", "placed_to"):
+        if a.get(k):
+            q[k] = a[k]
+    return [HttpCall("", "GET", ME + "/orders", q)]
+
+
+def _plan_get_order(a: dict) -> list[HttpCall]:
+    p = _o(a)
+    calls = [HttpCall("order", "GET", ORD, path_params=p), HttpCall("status", "GET", ORD + "/status", path_params=p)]
+    inc = set(a["include"])
+    if "tracking" in inc:
+        calls += [HttpCall("tracking", "GET", ORD + "/tracking", path_params=p),
+                  HttpCall("delivery_estimate", "GET", ORD + "/delivery-estimate", path_params=p)]
+    if "after_sales" in inc:
+        calls += [HttpCall("refunds", "GET", ORD + "/refunds", path_params=p),
+                  HttpCall("returns", "GET", ORD + "/returns", path_params=p)]
+    if "payment" in inc:
+        calls.append(HttpCall("payment", "GET", ORD + "/payment", path_params=p))
+    if "invoice" in inc:
+        calls.append(HttpCall("invoice", "GET", ORD + "/invoice", path_params=p))
+    return calls
+
+
+def _plan_check_eligibility(a: dict) -> list[HttpCall]:
+    p, action = _o(a), a["action"]
+    if action == "refund":
+        return [HttpCall("", "GET", ORD + "/refund-eligibility", {"reason": a["reason"]}, p)]
+    if action == "return":
+        return [HttpCall("", "GET", ORD + "/return-eligibility", {"reason": a["reason"]}, p)]
+    if action == "cancel":
+        return [HttpCall("", "GET", ORD + "/cancellation-eligibility", path_params=p)]
+    return [HttpCall("", "GET", ORD + "/delivery-estimate", path_params=p)]
+
+
+def _plan_create_ticket(a: dict) -> list[HttpCall]:
+    body: dict[str, Any] = {"category": a["category"], "subject": a["subject"], "description": a["description"],
+                            "order_number": a.get("order_number"), "policy_id": a.get("policy_id")}
+    if a["claim_type"] != "none":
+        body["claim"] = {"type": a["claim_type"], "order_item_id": a.get("order_item_id")}
+    return [HttpCall("", "POST", TICKETS, body=body)]
+
+
+def _plan_escalate(a: dict) -> list[HttpCall]:
+    body = {"category": a["category"], "subject": f"Escalation: {a['reason'][:150]}", "description": a["summary"],
+            "order_number": a.get("order_number"), "priority": a["priority"], "escalate": True,
+            "escalation_reason": a["reason"], "policy_id": a.get("policy_id")}
+    return [HttpCall("", "POST", TICKETS, body=body)]
+
+
+def _plan_get_account(_: dict) -> list[HttpCall]:
+    return [HttpCall("profile", "GET", ME), HttpCall("account", "GET", ME + "/account")]
+
+
+def _plan_get_tickets(a: dict) -> list[HttpCall]:
+    if a.get("ticket_number"):
+        return [HttpCall("", "GET", TICKETS + "/{ticket_number}", path_params={"ticket_number": a["ticket_number"]})]
+    return [HttpCall("", "GET", ME + "/tickets", {"page_size": 10, "sort": "-updated_at"})]
+
+
+def _plan_search_products(a: dict) -> list[HttpCall]:
+    if a.get("sku"):
+        return [HttpCall("", "GET", "/api/v1/products/{sku}", path_params={"sku": a["sku"]})]
+    q: dict[str, Any] = {"page_size": 10}
+    if a.get("query"):
+        q["q"] = a["query"]
+    if a.get("category"):
+        q["category"] = a["category"]
+    if a.get("in_stock_only"):
+        q["in_stock"] = True
+    return [HttpCall("", "GET", "/api/v1/products", q)]
+
+
+def _plan_search_policies(a: dict) -> list[HttpCall]:
+    if a.get("policy_id"):
+        return [HttpCall("", "GET", "/api/v1/kb/articles/{policy_id}", path_params={"policy_id": a["policy_id"]})]
+    q: dict[str, Any] = {"q": a["query"]}  # result count: KB_DEFAULT_TOP_K on the Tool API
+    if a["category"] != "any":
+        q["category"] = a["category"]
+    return [HttpCall("", "GET", "/api/v1/kb/search", q)]
+
+
+# ---- response compaction (keep the context lean; never drop decision fields) -------------
+
+
+def _compact_order(d: dict) -> dict:
+    t = d.get("tracking")
+    if isinstance(t, dict):
+        for s in t.get("shipments", []):
+            s["events"] = s.get("events", [])[:5]
+    return d
+
+
+def _compact_orders(d: dict) -> dict:
+    return {"orders": d.get("items", []), "page": d.get("page"), "total": d.get("total"), "has_next": d.get("has_next")}
+
+
+def _compact_eligibility(d: dict) -> dict:
+    # delay_credit: the delivery estimate's delay_credit block is the decision; keep lateness context.
+    if "delay_credit" in d and "verdict" not in d:
+        return {**d["delay_credit"], "days_late": d.get("days_late"),
+                "promised_delivery_date": d.get("promised_delivery_date")}
+    return d
+
+
+def _compact_products(d: dict) -> dict:
+    for p in d.get("items", []) if isinstance(d.get("items"), list) else []:
+        if len(p.get("description") or "") > 200:
+            p["description"] = p["description"][:200] + "..."
+    return d
+
+
+def _compact_kb(d: dict) -> dict:
+    for r in d.get("results", []):
+        if len(r.get("text", "")) > 1500:
+            r["text"] = r["text"][:1500] + " ..."
+    return d
 
 
 # ------------------------------------------------------------------------------ specs ------
@@ -136,30 +319,29 @@ class ToolSpec:
     description: str
     args_model: type[BaseModel]
     kind: ToolKind
-    method: str = "GET"
-    path: str = ""
-    query: dict[str, str] = field(default_factory=dict)  # arg name -> query param name
+    routes: tuple[tuple[str, str], ...] = ()  # every (method, path) the plan may call - contract-tested
+    plan: Callable[[dict], list[HttpCall]] | None = None
     action_type: E.ActionType | None = None
     compact: Callable[[Any], Any] | None = None
 
     @property
     def http(self) -> str:
-        return f"{self.method} {self.path}" if self.path else "agent-internal (eligibility check + pending action)"
+        if not self.routes:
+            return "agent-internal (eligibility check + pending action)"
+        return ", ".join(f"{m} {p}" for m, p in self.routes)
 
     def input_schema(self) -> dict[str, Any]:
         return strict_schema(self.args_model)
 
-    def to_anthropic(self, strict: bool) -> dict[str, Any]:
-        tool = {"name": self.name, "description": self.description, "input_schema": self.input_schema()}
-        if strict:
-            tool["strict"] = True
-        return tool
+    def definition(self) -> dict[str, Any]:
+        """Canonical, provider-neutral definition; adapters wrap it for their API."""
+        return {"name": self.name, "description": self.description, "input_schema": self.input_schema()}
 
 
 def strict_schema(model: type[BaseModel]) -> dict[str, Any]:
-    """Pydantic JSON schema -> strict-tool-compatible schema: every property required (optional ones
-    nullable), ``additionalProperties: false`` everywhere, unsupported keywords removed (Pydantic
-    still validates them client-side)."""
+    """Pydantic JSON schema -> strict-tool schema accepted by Anthropic and OpenAI: every property
+    required (optional ones nullable), ``additionalProperties: false`` everywhere, ``$ref`` inlined,
+    unsupported keywords removed (Pydantic still validates them server-side)."""
     schema = copy.deepcopy(model.model_json_schema())
     defs = schema.pop("$defs", {})
 
@@ -172,6 +354,7 @@ def strict_schema(model: type[BaseModel]) -> dict[str, Any]:
                 node["type"] = "object"
                 node["additionalProperties"] = False
                 node["required"] = list(node.get("properties", {}))
+                node.setdefault("properties", {})
             return node
         if isinstance(node, list):
             return [fix(v) for v in node]
@@ -180,116 +363,69 @@ def strict_schema(model: type[BaseModel]) -> dict[str, Any]:
     return fix(schema)
 
 
-# ---- response compaction (keep the context window lean; never drop decision fields) ------
-def _tracking(d: dict) -> dict:
-    for s in d.get("shipments", []):
-        s["events"] = s.get("events", [])[:5]
-    return d
+def _r(*pairs: tuple[str, str]) -> tuple[tuple[str, str], ...]:
+    return tuple(pairs)
 
-
-def _kb(d: dict) -> dict:
-    for r in d.get("results", []):
-        if len(r.get("text", "")) > 1500:
-            r["text"] = r["text"][:1500] + " ..."
-    return d
-
-
-def _orders(d: dict) -> dict:
-    return {"orders": d.get("items", []), "page": d.get("page"), "total": d.get("total"), "has_next": d.get("has_next")}
-
-
-ME = "/api/v1/customers/{me}"
-ORD = "/api/v1/orders/{order_number}"
 
 TOOLS: tuple[ToolSpec, ...] = (
-    ToolSpec("search_knowledge_base",
-             "Search the store policy knowledge base (refunds, returns, shipping, delays, damaged items, payments, "
-             "privacy, warranty, escalation). Call this for ANY policy question and before explaining a decision, "
-             "so the answer cites the governing policy_id. Results marked agent_reference_only must not be quoted.",
-             KbSearchArgs, "read", "GET", "/api/v1/kb/search", {"query": "q", "category": "category"}, compact=_kb),
-    ToolSpec("get_policy_article", "Fetch one full policy article by policy_id when a search snippet is not enough.",
-             PolicyArgs, "read", "GET", "/api/v1/kb/articles/{policy_id}"),
-    ToolSpec("get_customer_profile", "Get the authenticated customer's profile (name, loyalty tier, account status).",
-             NoArgs, "read", "GET", ME),
-    ToolSpec("get_account_summary",
-             "Get account details: store-credit balance, saved payment methods (masked), order and open-ticket counts. "
-             "Call for store credit, payment-method or account questions.", NoArgs, "read", "GET", ME + "/account"),
-    ToolSpec("get_customer_addresses", "List the customer's saved addresses. Only when they ask about addresses.",
-             NoArgs, "read", "GET", ME + "/addresses"),
-    ToolSpec("list_customer_orders",
-             "List the customer's orders, newest first. Call this first whenever the customer refers to an order "
-             "without giving its number ('my latest order', 'my laptop order').",
-             ListOrdersArgs, "read", "GET", ME + "/orders", {"status": "status", "page": "page"}, compact=_orders),
-    ToolSpec("get_order_details", "Full order details: items, amounts, order value, shipments, refund count, disputes.",
-             OrderArgs, "read", "GET", ORD),
-    ToolSpec("get_order_status", "Current order status with its meaning and next step (ORD-005).",
-             OrderArgs, "read", "GET", ORD + "/status"),
-    ToolSpec("get_order_tracking",
-             "Shipment tracking: carrier, tracking link, scan history, split shipments, days late. Call for "
-             "'where is my order', delivery problems, missing items (split shipment check) and lost packages.",
-             OrderArgs, "read", "GET", ORD + "/tracking", compact=_tracking),
-    ToolSpec("get_order_items", "Order lines with order_item_id, SKU, price and return policy class.",
-             OrderArgs, "read", "GET", ORD + "/items"),
-    ToolSpec("get_order_payment",
-             "Payment events (authorizations, captures, refunds, declines), masked payment method and disputes. "
-             "Call for billing, double-charge, declined payment and chargeback questions.",
-             OrderArgs, "read", "GET", ORD + "/payment"),
-    ToolSpec("get_order_history", "Order status history timeline.", OrderArgs, "read", "GET", ORD + "/history"),
-    ToolSpec("get_order_invoice", "Invoice/receipt for an order (PAY-006).", OrderArgs, "read", "GET", ORD + "/invoice"),
-    ToolSpec("get_delivery_estimate",
-             "Promised vs carrier delivery dates, days late, and delay goodwill credit eligibility (DELAY-001). "
-             "Call when the customer says an order is late or asks for compensation.",
-             OrderArgs, "read", "GET", ORD + "/delivery-estimate"),
-    ToolSpec("check_refund_eligibility",
-             "Authoritative refund decision for an order: verdict, reasons, policy_ids, estimated refund, whether "
-             "a return or photos are required and whether human approval is needed. Always call before discussing "
-             "whether a refund is possible. Read-only: it never issues a refund.",
-             OrderReasonArgs, "read", "GET", ORD + "/refund-eligibility", {"reason": "reason"}),
-    ToolSpec("check_return_eligibility",
-             "Per-item return eligibility, conditions, restocking fees and who pays return shipping. Read-only.",
-             OrderReasonArgs, "read", "GET", ORD + "/return-eligibility", {"reason": "reason"}),
-    ToolSpec("check_cancellation_eligibility",
-             "Whether an order can still be cancelled and how payment would be handled. Read-only.",
-             OrderArgs, "read", "GET", ORD + "/cancellation-eligibility"),
-    ToolSpec("get_order_refunds", "Existing refunds on an order (status, amount, posting time). Call for "
-             "'where is my refund' and 'why was my refund rejected'.", OrderArgs, "read", "GET", ORD + "/refunds"),
-    ToolSpec("get_order_returns", "Existing returns (RMAs) on an order and their status.",
-             OrderArgs, "read", "GET", ORD + "/returns"),
-    ToolSpec("search_products", "Search the product catalog (title, brand, SKU, category) for product questions.",
-             ProductSearchArgs, "read", "GET", "/api/v1/products", {"query": "q", "category": "category"}),
-    ToolSpec("get_product", "Product details by SKU: price, stock, return rules, warranty.",
-             ProductArgs, "read", "GET", "/api/v1/products/{sku}"),
-    ToolSpec("list_support_tickets", "The customer's support tickets and their status.",
-             NoArgs, "read", "GET", ME + "/tickets"),
-    ToolSpec("create_support_ticket",
-             "Open a support ticket. Use for wrong/damaged/missing items (set claim_type so photos are requested), "
-             "warranty claims and anything needing follow-up. Does not move money.",
-             TicketArgs, "write_low_risk", "POST", "/api/v1/support-tickets"),
-    ToolSpec("escalate_to_human",
-             "Hand the conversation to a human with an ESC-002 summary. REQUIRED for: order value over $100 needing "
-             "approval, legal threats, safety/injury, abuse that continues, fraud or account takeover, privacy "
-             "requests, open chargebacks, tool failures that block an answer, third contact on the same issue, "
-             "or when the customer asks for a human.",
-             EscalateArgs, "write_low_risk", "POST", "/api/v1/support-tickets"),
+    ToolSpec("find_orders", "List the customer's orders, newest first. Use when the order number is not known.",
+             FindOrdersArgs, "read", _r(("GET", ME + "/orders")), _plan_find_orders, compact=_compact_orders),
+    ToolSpec("get_order",
+             "Order details, status, next step and items (with order_item_id). Add sections: tracking (carrier, "
+             "scans, split shipments, days late), after_sales (existing refunds and returns), payment (charges, "
+             "declines, disputes), invoice.",
+             GetOrderArgs, "read",
+             _r(("GET", ORD), ("GET", ORD + "/status"), ("GET", ORD + "/tracking"), ("GET", ORD + "/delivery-estimate"),
+                ("GET", ORD + "/refunds"), ("GET", ORD + "/returns"), ("GET", ORD + "/payment"),
+                ("GET", ORD + "/invoice")),
+             _plan_get_order, compact=_compact_order),
+    ToolSpec("check_eligibility",
+             "Authoritative, read-only decision on a refund, return, cancellation or delay credit: verdict, reasons, "
+             "amounts, approvals needed, policy_ids. Call before discussing whether one is possible.",
+             CheckEligibilityArgs, "read",
+             _r(("GET", ORD + "/refund-eligibility"), ("GET", ORD + "/return-eligibility"),
+                ("GET", ORD + "/cancellation-eligibility"), ("GET", ORD + "/delivery-estimate")),
+             _plan_check_eligibility, compact=_compact_eligibility),
     ToolSpec("propose_refund",
-             "Prepare a refund for the customer to confirm. Runs the eligibility check; if eligible it records a "
-             "pending action and returns a summary to present. It does NOT issue anything - only call it when the "
-             "customer explicitly asks for a refund, then ask them to confirm.",
-             ProposeRefundArgs, "proposal", action_type=E.ActionType.REFUND),
+             "Prepare a refund for the customer to confirm. Executes nothing. Only when they explicitly request a "
+             "refund.", ProposeRefundArgs, "proposal", action_type=E.ActionType.REFUND),
     ToolSpec("propose_return",
-             "Prepare a return (RMA) for the customer to confirm. Only when they explicitly ask to return items.",
-             ProposeReturnArgs, "proposal", action_type=E.ActionType.RETURN),
-    ToolSpec("propose_order_cancellation",
-             "Prepare an order cancellation for the customer to confirm. Only when they explicitly ask to cancel.",
-             ProposeCancelArgs, "proposal", action_type=E.ActionType.CANCELLATION),
+             "Prepare a return for the customer to confirm. Executes nothing. Only when they explicitly request a "
+             "return or exchange.", ProposeReturnArgs, "proposal", action_type=E.ActionType.RETURN),
+    ToolSpec("propose_cancellation",
+             "Prepare an order cancellation for the customer to confirm. Executes nothing. Only when they explicitly "
+             "request it.", ProposeCancellationArgs, "proposal", action_type=E.ActionType.CANCELLATION),
     ToolSpec("propose_delay_credit",
-             "Prepare the DELAY-001 goodwill store credit for a late order, for the customer to confirm.",
-             OrderArgs, "proposal", action_type=E.ActionType.DELAY_CREDIT),
+             "Prepare a goodwill store credit for a late order, for the customer to confirm. Executes nothing.",
+             OrderOnlyArgs, "proposal", action_type=E.ActionType.DELAY_CREDIT),
+    ToolSpec("create_ticket",
+             "Open a support ticket or an item claim (damaged, defective, wrong, missing). Moves no money. For urgent "
+             "or mandatory handoff use escalate_to_human.",
+             CreateTicketArgs, "write_low_risk", _r(("POST", TICKETS)), _plan_create_ticket),
+    ToolSpec("escalate_to_human",
+             "Hand the conversation to a human now, with a summary so the customer need not repeat anything.",
+             EscalateArgs, "write_low_risk", _r(("POST", TICKETS)), _plan_escalate),
+    ToolSpec("get_account",
+             "Customer profile, loyalty tier, store credit, masked payment methods, order and open-ticket counts.",
+             NoArgs, "read", _r(("GET", ME), ("GET", ME + "/account")), _plan_get_account),
+    ToolSpec("get_tickets", "The customer's support tickets, or one ticket with its messages.",
+             GetTicketsArgs, "read", _r(("GET", ME + "/tickets"), ("GET", TICKETS + "/{ticket_number}")),
+             _plan_get_tickets),
+    ToolSpec("search_products",
+             "Search the catalog, or get one product by SKU: price, stock, return rules, warranty.",
+             SearchProductsArgs, "read", _r(("GET", "/api/v1/products"), ("GET", "/api/v1/products/{sku}")),
+             _plan_search_products, compact=_compact_products),
+    ToolSpec("search_policies",
+             "Retrieve store policy passages with policy_id and score. Use for every policy question. Results marked "
+             "agent_reference_only must not be quoted.",
+             SearchPoliciesArgs, "retrieval", _r(("GET", "/api/v1/kb/search"), ("GET", "/api/v1/kb/articles/{policy_id}")),
+             _plan_search_policies, compact=_compact_kb),
 )
 
 TOOLS_BY_NAME: dict[str, ToolSpec] = {t.name: t for t in TOOLS}
 
 
-def anthropic_tools(strict: bool) -> list[dict[str, Any]]:
-    """Deterministic order and content -> byte-stable prefix for prompt caching."""
-    return [t.to_anthropic(strict) for t in TOOLS]
+def tool_definitions() -> list[dict[str, Any]]:
+    """Deterministic order and content -> byte-stable prefix for prompt caching on every provider.
+    docs/AGENT_TOOL_INVENTORY.json is this list (a test keeps them identical)."""
+    return [t.definition() for t in TOOLS]

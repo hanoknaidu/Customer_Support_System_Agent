@@ -1,19 +1,27 @@
-"""LangGraph orchestration of one agent run.
+"""The harness loop (ReAct) as a LangGraph graph. See docs/AGENT_DESIGN.md §8.
 
-    START -> guard -> classify -> agent <-> tools
+    START -> guard -> prepare -> agent <-> tools
                                    |
                                    v
                                 finalize -> END
 
 * guard     deterministic input guardrails; persists the *sanitized* user message.
-* classify  structured-output intent classification (LLM, heuristic fallback).
-* agent     one model turn with the tool catalog; routes to tools or finalize.
-* tools     executes all tool_use blocks of the turn concurrently; one user message of results.
-* finalize  output guardrails + enforcement of mandatory escalations and tool-failure handoffs.
+* prepare   heuristic intent label (analytics only) + the run's canonical message list.
+* agent     REASON: one call to the model the user selected.
+* tools     ACT + OBSERVE: run every tool call of the turn concurrently, append all results.
+* finalize  enforce mandatory escalations, compose stop messages, scrub the reply.
 
-The compiled graph is stateless and shared; per-run dependencies arrive via ``config``. Conversation
-state lives in our own tables, so no LangGraph checkpointer is needed and any replica can serve
-any turn.
+One iteration = one model call plus the tools it requests. Exit criteria:
+
+    completed          the model answered without tool calls (done, a question, or a confirmation ask)
+    max_iterations     AGENT_MAX_ITERATIONS (10) model calls used; the 10th turn's tool calls are not run
+    model_unavailable  the selected model failed after retries (no fallback to another model)
+    refused            the model refused
+    invalid_response   empty or truncated reply
+    timeout            wall clock above AGENT_RUN_TIMEOUT_S (handled by AgentService)
+
+Tool errors are observations, not exits. The compiled graph is stateless; per-run dependencies
+arrive via ``config`` and conversation state lives in our own tables (no checkpointer).
 """
 
 from __future__ import annotations
@@ -28,9 +36,9 @@ from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, START, StateGraph
 
 from app.agent import guardrails
-from app.agent.intent import IntentResult, classify_intent
-from app.agent.llm import LLMClient, LLMError
-from app.agent.prompts import run_context
+from app.agent.intent import IntentResult, heuristic_intent
+from app.agent.llm import LLMClient, LLMError, ModelSpec
+from app.agent.prompts import LAST_STEP_NOTE, run_context
 from app.agent.recorder import RunRecorder
 from app.agent.tools.executor import ToolExecutor
 from app.core.config import Settings
@@ -38,6 +46,15 @@ from app.core.logging import get_logger
 from app.domain import enums as E
 
 log = get_logger(__name__)
+
+
+class StopReason:
+    COMPLETED = "completed"
+    MAX_ITERATIONS = "max_iterations"
+    MODEL_UNAVAILABLE = "model_unavailable"
+    REFUSED = "refused"
+    INVALID_RESPONSE = "invalid_response"
+    TIMEOUT = "timeout"
 
 
 class AgentState(TypedDict, total=False):
@@ -48,8 +65,9 @@ class AgentState(TypedDict, total=False):
     intent: IntentResult
     messages: list[dict[str, Any]]
     tool_uses: list[dict[str, Any]]
-    rounds: int
+    iterations: int
     final_text: str | None
+    stop_reason: str
     error_code: str | None
     status: str
     reply: str
@@ -58,22 +76,43 @@ class AgentState(TypedDict, total=False):
 @dataclass
 class RunDeps:
     llm: LLMClient
+    model: ModelSpec
     settings: Settings
     system_prompt: str
     tools_schema: list[dict[str, Any]]
     executor: ToolExecutor
     recorder: RunRecorder
     customer_ref: str
-    first_name: str
     today: str
     prior_flags: list[str]
     pending_summary: str | None
     persist_user_message: Callable[[str, dict[str, Any]], Awaitable[None]]
     allowed_emails: set[str] = field(default_factory=set)
+    iterations: int = 0  # mirrored here so a timeout can report progress
 
 
 def _deps(config: RunnableConfig) -> RunDeps:
     return config["configurable"]["deps"]
+
+
+# ------------------------------------------------------------------------------ messages ----
+
+
+def max_iterations_message(settings: Settings, limit: int) -> str:
+    return (f"I apologize, but something went wrong on our side while I was working on your request. I reached my "
+            f"limit of {limit} steps and have stopped here rather than give you an incomplete answer. Please try "
+            f"again, or rephrase your request with your order number. You may also contact our team at "
+            f"{settings.support_email}.")
+
+
+def timeout_message(settings: Settings) -> str:
+    return ("I apologize, but your request took longer than expected and I have stopped working on it. Please try "
+            f"again in a moment. You may also contact our team at {settings.support_email}.")
+
+
+def model_unavailable_message(settings: Settings, model: ModelSpec) -> str:
+    return (f"I apologize, but the selected model ({model.label}) is unavailable right now. Please choose another "
+            f"model and send your message again, or contact our team at {settings.support_email}.")
 
 
 # ------------------------------------------------------------------------------ nodes ------
@@ -93,130 +132,151 @@ async def guard_node(state: AgentState, config: RunnableConfig) -> dict[str, Any
     return {"check": check, "sanitized_message": check.sanitized}
 
 
-async def classify_node(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
+async def prepare_node(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
     d = _deps(config)
-    start = time.perf_counter()
-    s = d.settings
-    result, resp, err = await classify_intent(d.llm, message=state["sanitized_message"], history=state["history"],
-                                              model=s.llm_classifier_model, effort=s.llm_classifier_effort,
-                                              max_tokens=s.llm_classifier_max_tokens)
-    if resp is not None:
-        d.recorder.usage.add(resp.usage)
-        d.recorder.llm_calls += 1
-    await d.recorder.step(
-        E.StepType.INTENT, "classify_intent", E.StepStatus.SUCCESS if err is None else E.StepStatus.ERROR,
-        summary=f"{result.intent.value} ({result.confidence:.2f}, {result.source})",
-        data={**result.as_dict(), "fallback_reason": err}, duration_ms=int((time.perf_counter() - start) * 1000))
+    intent = heuristic_intent(state["sanitized_message"])
+    await d.recorder.step(E.StepType.INTENT, "label_intent", summary=f"{intent.intent.value} (heuristic)",
+                          data=intent.as_dict())
     check = state["check"]
     context = run_context(
-        customer_ref=d.customer_ref, first_name=d.first_name, today=d.today, intent=result.as_dict(),
-        flags=check.flags, notes=check.notes, escalation_reason=check.escalation.reason if check.escalation else None,
+        customer_ref=d.customer_ref, today=d.today, order_numbers=intent.order_numbers, flags=check.flags,
+        notes=check.notes, escalation_reason=check.escalation.reason if check.escalation else None,
         pending_action=d.pending_summary)
-    messages: list[dict[str, Any]] = [*state["history"]]
-    if d.settings.llm_system_messages:
-        messages += [{"role": "user", "content": state["sanitized_message"]}, {"role": "system", "content": context}]
-    else:
-        messages.append({"role": "user", "content": [
-            {"type": "text", "text": f"<platform_context>\n{context}\n</platform_context>"},
-            {"type": "text", "text": state["sanitized_message"]}]})
-    return {"intent": result, "messages": messages, "rounds": 0, "tool_uses": []}
+    messages: list[dict[str, Any]] = [*state["history"], {"role": "user", "content": state["sanitized_message"]},
+                                      {"role": "context", "content": context}]
+    return {"intent": intent, "messages": messages, "iterations": 0, "tool_uses": []}
 
 
 async def agent_node(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
+    """REASON: one model call. Decides whether the loop continues (tool calls) or exits."""
     d = _deps(config)
     s = d.settings
-    force_answer = state["rounds"] >= s.agent_max_tool_rounds or d.executor.calls >= s.agent_max_tool_calls
+    limit = s.agent_max_iterations
+    iteration = state["iterations"] + 1
+    messages = state["messages"]
+    if iteration == limit:  # tell the model this is its last step, so it answers with what it has
+        messages = [*messages, {"role": "context", "content": LAST_STEP_NOTE}]
     start = time.perf_counter()
     try:
-        resp = await d.llm.complete(purpose="agent", system=d.system_prompt, messages=state["messages"],
-                                    tools=d.tools_schema, max_tokens=s.llm_max_tokens, effort=s.llm_effort,
-                                    tool_choice_none=force_answer)
+        resp = await d.llm.complete(model=d.model, purpose="agent", system=d.system_prompt, messages=messages,
+                                    tools=d.tools_schema, max_tokens=s.llm_max_tokens, effort=s.llm_effort)
     except LLMError as exc:
         await d.recorder.step(E.StepType.ERROR, "llm_unavailable", E.StepStatus.ERROR, summary=exc.code,
+                              data={"model": d.model.id, "iteration": iteration},
                               duration_ms=int((time.perf_counter() - start) * 1000))
-        return {"final_text": None, "error_code": exc.code, "tool_uses": []}
+        return {"final_text": None, "error_code": exc.code, "tool_uses": [], "iterations": iteration,
+                "stop_reason": StopReason.MODEL_UNAVAILABLE}
 
+    d.iterations = iteration
     d.recorder.usage.add(resp.usage)
     d.recorder.llm_calls += 1
-    d.recorder.model = resp.model
+    d.recorder.model = resp.model or d.model.id
     names = [t["name"] for t in resp.tool_uses]
     await d.recorder.step(
-        E.StepType.LLM_CALL, f"agent_turn_{state['rounds'] + 1}", E.StepStatus.SUCCESS,
+        E.StepType.LLM_CALL, f"iteration_{iteration}", E.StepStatus.SUCCESS,
         summary=f"stop_reason={resp.stop_reason}" + (f"; tools: {', '.join(names)}" if names else ""),
-        data={"stop_reason": resp.stop_reason, "model": resp.model, "tool_calls": names,
-              "forced_answer": force_answer, "usage": resp.usage.__dict__, "request_id": resp.request_id},
+        data={"stop_reason": resp.stop_reason, "model": resp.model, "provider": resp.provider, "tool_calls": names,
+              "usage": resp.usage.__dict__, "request_id": resp.request_id, "iteration": iteration},
         duration_ms=int((time.perf_counter() - start) * 1000))
-    messages = [*state["messages"], {"role": "assistant", "content": resp.raw_content}]
+    assistant = {"role": "assistant", "content": resp.text, "tool_calls": resp.tool_uses, "provider": resp.provider,
+                 "raw": resp.raw_content}
+    messages = [*messages, assistant]
+    base = {"messages": messages, "iterations": iteration}
 
-    if resp.stop_reason == "tool_use" and resp.tool_uses and not force_answer:
+    if resp.tool_uses and resp.stop_reason != "refusal":
+        if iteration >= limit:  # the limit is reached: these calls are not executed
+            await d.recorder.step(E.StepType.GUARDRAIL, "max_iterations_reached", E.StepStatus.BLOCKED,
+                                  summary=f"{limit} model calls used; {len(names)} requested tool call(s) not run",
+                                  data={"limit": limit, "unexecuted_tools": names})
+            return {**base, "tool_uses": [], "final_text": None, "stop_reason": StopReason.MAX_ITERATIONS,
+                    "error_code": "MAX_ITERATIONS"}
         await d.recorder.step(E.StepType.DECISION, "tool_selection", summary="Selected: " + ", ".join(names),
-                              data={"tools": names, "round": state["rounds"] + 1})
-        return {"messages": messages, "tool_uses": resp.tool_uses}
+                              data={"tools": names, "iteration": iteration})
+        return {**base, "tool_uses": resp.tool_uses}
     if resp.stop_reason == "refusal":
-        return {"messages": messages, "tool_uses": [], "final_text": None, "error_code": "LLM_REFUSAL"}
+        return {**base, "tool_uses": [], "final_text": None, "error_code": "LLM_REFUSAL",
+                "stop_reason": StopReason.REFUSED}
     if not resp.text.strip():
-        return {"messages": messages, "tool_uses": [], "final_text": None,
-                "error_code": "LLM_EMPTY_RESPONSE" if resp.stop_reason != "max_tokens" else "LLM_MAX_TOKENS"}
-    return {"messages": messages, "tool_uses": [], "final_text": resp.text.strip()}
+        return {**base, "tool_uses": [], "final_text": None, "stop_reason": StopReason.INVALID_RESPONSE,
+                "error_code": "LLM_MAX_TOKENS" if resp.stop_reason == "max_tokens" else "LLM_EMPTY_RESPONSE"}
+    return {**base, "tool_uses": [], "final_text": resp.text.strip(), "stop_reason": StopReason.COMPLETED}
 
 
 async def tools_node(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
+    """ACT + OBSERVE: run the turn's tool calls concurrently; all results go back in one message."""
     d = _deps(config)
     results = await asyncio.gather(*(d.executor.run(tu) for tu in state["tool_uses"]))
-    # All tool_result blocks go back in ONE user message (keeps parallel tool use working).
-    return {"messages": [*state["messages"], {"role": "user", "content": list(results)}], "tool_uses": [],
-            "rounds": state["rounds"] + 1}
+    return {"messages": [*state["messages"], {"role": "tool", "results": list(results)}], "tool_uses": []}
 
 
-async def finalize_node(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
-    d = _deps(config)
+async def finalize(d: RunDeps, *, sanitized_message: str, check: guardrails.InputCheck | None,
+                   final_text: str | None, stop_reason: str, error_code: str | None) -> tuple[str, E.RunStatus]:
+    """Compose the reply for any exit, enforce mandatory escalations, scrub. Shared with the timeout path."""
     ex = d.executor
-    check = state["check"]
-    sla = d.settings.support_sla
-    text = state.get("final_text")
-    error = state.get("error_code")
+    s = d.settings
+    customer_msg = f"Customer message: {sanitized_message[:1500]}"
+    text = final_text
 
     if text is None:
-        if error == "LLM_REFUSAL":
-            text = (f"I'm not able to help with that request here. If you need help with an order, I'm happy to look "
-                    f"into it, or you can reach our team at {d.settings.support_email}.")
+        if stop_reason == StopReason.REFUSED:
+            text = (f"I am not able to help with that request here. If you need help with an order, I would be glad "
+                    f"to look into it, or you can reach our team at {s.support_email}.")
+        elif stop_reason == StopReason.MODEL_UNAVAILABLE:
+            text = model_unavailable_message(s, d.model)  # the user can pick another model: no ticket by default
+        elif stop_reason in (StopReason.MAX_ITERATIONS, StopReason.TIMEOUT):
+            text = (max_iterations_message(s, s.agent_max_iterations) if stop_reason == StopReason.MAX_ITERATIONS
+                    else timeout_message(s))
+            if ex.pending_action is None and ex.escalation is None:
+                await ex.escalate(reason=f"Agent stopped ({stop_reason}) before answering (GUARD-001)",
+                                  summary=customer_msg, category="other", policy_id="GUARD-001")
         else:
-            text = "I'm sorry - I'm having trouble on my side right now and don't want to give you a wrong answer."
+            text = ("I apologize, but I am having trouble on my side right now and do not want to give you an "
+                    "incorrect answer.")
             if ex.escalation is None:
-                await ex.escalate(reason=f"Assistant unavailable ({error}) - customer needs follow-up (GUARD-001)",
-                                  summary=f"Customer message: {state['sanitized_message'][:1500]}",
-                                  category="other", policy_id="GUARD-001")
+                await ex.escalate(reason=f"Assistant error ({error_code}) - customer needs follow-up (GUARD-001)",
+                                  summary=customer_msg, category="other", policy_id="GUARD-001")
 
-    if check.escalation and ex.escalation is None:
+    if check is not None and check.escalation and ex.escalation is None:
         e = check.escalation
-        await ex.escalate(reason=e.reason, summary=f"Customer message: {state['sanitized_message'][:1500]}",
-                          category=e.category, policy_id=e.policy_id, priority=e.priority)
+        await ex.escalate(reason=e.reason, summary=customer_msg, category=e.category, policy_id=e.policy_id,
+                          priority=e.priority)
         await d.recorder.step(E.StepType.ESCALATION, "mandatory_escalation_enforced",
                               summary=f"{e.reason}: model did not escalate; platform escalated",
                               data={"policy_id": e.policy_id, "ticket": ex.escalation.ticket_number if ex.escalation else None})
-    elif ex.infra_failures and ex.escalation is None and ex.pending_action is None:
-        await ex.escalate(reason="Tool failure blocked a verified answer (GUARD-001)",
-                          summary=f"Customer message: {state['sanitized_message'][:1500]}",
+    elif (ex.infra_failures and ex.escalation is None and ex.pending_action is None
+          and stop_reason == StopReason.COMPLETED):
+        await ex.escalate(reason="Tool failure blocked a verified answer (GUARD-001)", summary=customer_msg,
                           category="other", policy_id="GUARD-001")
         await d.recorder.step(E.StepType.ESCALATION, "tool_failure_escalation",
                               summary="A tool failed during the run; platform escalated (GUARD-001)")
 
+    if ex.pending_action is not None and final_text is None:
+        text += f" An action is prepared and still needs your confirmation: {ex.pending_action.summary}"
     if ex.escalation and ex.escalation.ticket_number not in text:
-        text += (f"\n\nI've passed this to a teammate (ticket {ex.escalation.ticket_number}) with everything so far, "
-                 f"so you won't need to repeat yourself. You'll hear back within {sla}.")
+        text += (f"\n\nI have passed this to a teammate (ticket {ex.escalation.ticket_number}) with everything so far, "
+                 f"so you will not need to repeat yourself. You will hear back within {s.support_sla}.")
     reply = guardrails.check_output(text, allowed_emails=d.allowed_emails)
 
     if ex.pending_action is not None:
         status = E.RunStatus.AWAITING_CONFIRMATION
     elif ex.escalation is not None:
         status = E.RunStatus.ESCALATED
-    elif error is not None and state.get("final_text") is None:
+    elif final_text is None:
         status = E.RunStatus.FAILED
     else:
         status = E.RunStatus.COMPLETED
     await d.recorder.step(E.StepType.RESPONSE, "final_response", summary=reply[:300],
-                          data={"status": status.value, "length": len(reply), "policy_ids": d.recorder.policy_ids,
-                                "scrubbed": reply != text})
+                          data={"status": status.value, "stop_reason": stop_reason, "iterations": d.iterations,
+                                "length": len(reply), "policy_ids": d.recorder.policy_ids, "scrubbed": reply != text})
+    return reply, status
+
+
+async def finalize_node(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
+    d = _deps(config)
+    reply, status = await finalize(d, sanitized_message=state["sanitized_message"], check=state.get("check"),
+                                   final_text=state.get("final_text"),
+                                   stop_reason=state.get("stop_reason") or StopReason.INVALID_RESPONSE,
+                                   error_code=state.get("error_code"))
     return {"reply": reply, "status": status.value}
 
 
@@ -227,14 +287,19 @@ def _route_after_agent(state: AgentState) -> str:
 def build_graph():
     g = StateGraph(AgentState)
     g.add_node("guard", guard_node)
-    g.add_node("classify", classify_node)
+    g.add_node("prepare", prepare_node)
     g.add_node("agent", agent_node)
     g.add_node("tools", tools_node)
     g.add_node("finalize", finalize_node)
     g.add_edge(START, "guard")
-    g.add_edge("guard", "classify")
-    g.add_edge("classify", "agent")
+    g.add_edge("guard", "prepare")
+    g.add_edge("prepare", "agent")
     g.add_conditional_edges("agent", _route_after_agent, {"tools": "tools", "finalize": "finalize"})
     g.add_edge("tools", "agent")
     g.add_edge("finalize", END)
     return g.compile()
+
+
+def recursion_limit(settings: Settings) -> int:
+    """LangGraph super-steps: guard + prepare + finalize + 2 per iteration (agent, tools), with margin."""
+    return 2 * settings.agent_max_iterations + 10

@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+from typing import Annotated
+
 from fastapi import APIRouter, Depends
 
-from app.api.deps import ContainerDep, SessionDep, limit_auth
-from app.core.errors import AuthenticationError, ForbiddenError
+from app.api.deps import Authorized, ContainerDep, SessionDep, limit_auth
+from app.core.errors import AuthenticationError, ForbiddenError, NotFoundError
 from app.core.logging import get_logger
-from app.core.security import CUSTOMER_SCOPES, STAFF_SCOPES
+from app.core.security import CUSTOMER_SCOPES, STAFF_SCOPES, Principal, Scope
 from app.domain.enums import CustomerStatus
 from app.repositories.commerce import CustomerRepository, StaffRepository
 from app.schemas.common import ERROR_RESPONSES, customer_ref
-from app.schemas.platform import TokenRequest, TokenResponse
+from app.schemas.platform import MeOut, TokenRequest, TokenResponse
+from app.services.conversations import require_customer
 
 router = APIRouter(prefix="/auth", tags=["Auth"], responses=ERROR_RESPONSES)
 log = get_logger(__name__)
@@ -44,3 +47,14 @@ async def issue_token(body: TokenRequest, session: SessionDep, container: Contai
     return TokenResponse(access_token=token, expires_in=ttl, role="customer",
                          customer_id=customer_ref(customer.customer_id), scopes=sorted(CUSTOMER_SCOPES))
 
+
+
+@router.get("/me", response_model=MeOut, summary="The signed-in customer")
+async def me(principal: Annotated[Principal, Depends(Authorized(Scope.AGENT_READ))],
+             session: SessionDep) -> MeOut:
+    """Name and email for the chat UI's account panel. Customer tokens only."""
+    customer = await CustomerRepository(session).get(require_customer(principal))
+    if customer is None:
+        raise NotFoundError("Customer not found.", code="CUSTOMER_NOT_FOUND")
+    return MeOut(customer_id=customer_ref(customer.customer_id), first_name=customer.first_name,
+                 last_name=customer.last_name, email=customer.email)
