@@ -11,7 +11,9 @@ import type { Citation, ConversationId, Customer, MessageId, Turn } from "../typ
  *   loadTurns            ← GET    /agent/sessions/{id}/messages        (MessageOut pages → turns)
  *   createConversation   → POST   /agent/sessions                     (idempotent)
  *   deleteConversation   → DELETE /agent/sessions/{id}
+ *   listModels           ← GET    /agent/models                       (ModelOut[]: the model picker)
  *   sendMessage          → POST   /agent/chat/stream                  (SSE: accepted, message, done | error)
+ *     model              → model (omitted when unset: the server uses its default)
  *     customer           → customer_id ("me": the token decides who the customer is)
  *     message            → message
  *     context.history    → not sent: the backend rebuilds history from session_id
@@ -24,7 +26,18 @@ export interface SendMessageRequest {
   humanMessageId: MessageId;
   message: string;
   context: AgentContext;
+  /** Catalog model id from listModels(). Omit to let the server use its default. */
+  model?: string;
   signal?: AbortSignal;
+}
+
+/** One entry in the model picker. Unavailable models (no API key on the server) are shown disabled. */
+export interface ModelOption {
+  id: string;
+  label: string;
+  provider: string;
+  available: boolean;
+  isDefault: boolean;
 }
 
 export interface SendMessageResponse {
@@ -46,6 +59,7 @@ export interface ChatClient {
   loadTurns(conversationId: ConversationId): Promise<Turn[]>;
   createConversation(conversationId: ConversationId): Promise<void>;
   deleteConversation(conversationId: ConversationId): Promise<void>;
+  listModels(): Promise<ModelOption[]>;
   sendMessage(request: SendMessageRequest): Promise<SendMessageResponse>;
 }
 

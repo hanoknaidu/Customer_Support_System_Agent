@@ -122,7 +122,7 @@ session.
 | GET | `/agent/runs/{run_id}/steps` | Ordered execution events |
 | GET | `/agent/runs/{run_id}/tools` | Tool invocations: templated route, HTTP status, outcome, attempts, latency, redacted summary |
 | GET | `/agent/runs/{run_id}/trace` | Run + user message + final response + steps + tools |
-| GET | `/agent/models` | Models the user can choose (enabled in `LLM_MODELS` and the provider has a key); send the `id` as `model` on chat |
+| GET | `/agent/models` | Models for the picker: every model enabled in `LLM_MODELS`, with `available: false` when its provider has no key (shown disabled). Send an available `id` as `model` on chat |
 | GET | `/agent/tools` | The tool catalog the model sees (name, description, kind, HTTP mapping, JSON schema) |
 | GET | `/agent/health` | Postgres, KB, LLM (configured? circuit state), Tool API circuit, Redis |
 

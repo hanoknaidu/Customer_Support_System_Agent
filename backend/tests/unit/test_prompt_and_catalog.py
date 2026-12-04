@@ -56,3 +56,16 @@ def test_llm_models_accepts_a_comma_separated_env_value(monkeypatch):
     assert Settings(_env_file=None).llm_models == ["claude-sonnet-5-5", "gpt-6.2-sol"]
     monkeypatch.setenv("LLM_PROVIDER", "anthropic")  # pre-gateway .env files keep working
     assert Settings(_env_file=None).llm_provider == "gateway"
+
+
+def test_model_options_lists_keyless_models_as_unavailable_but_resolve_still_rejects_them():
+    import pytest
+
+    from app.harness.gateway import ModelNotAvailableError, ModelRouter
+
+    router = ModelRouter(make_settings(), {"anthropic": True, "openai": False})
+    options = {m.id: ok for m, ok in router.model_options()}
+    assert options["claude-sonnet-5-5"] is True and options["gpt-6-luna"] is False
+    assert [m.id for m in router.models()] == [m for m, ok in options.items() if ok]
+    with pytest.raises(ModelNotAvailableError):
+        router.resolve("gpt-6-luna")

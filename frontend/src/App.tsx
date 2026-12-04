@@ -10,6 +10,7 @@ import { PromptBar, type PromptBarHandle } from "./components/PromptBar";
 import { Sidebar } from "./components/Sidebar";
 import { SignIn } from "./components/SignIn";
 import { useChat } from "./state/useChat";
+import { useModels } from "./state/useModels";
 import type { ConversationId, Customer } from "./types";
 
 /** VITE_USE_MOCK=true: the Phase 1 in-browser demo, with no backend and no sign-in. */
@@ -81,7 +82,8 @@ interface ChatAppProps {
 }
 
 function ChatApp({ client, customer, note, onSignOut }: ChatAppProps) {
-  const chat = useChat(client, customer);
+  const { models, selectedModel, selectModel } = useModels(client);
+  const chat = useChat(client, customer, selectedModel);
   const [sidebarOpen, setSidebarOpen] = useState(() => !isNarrow());
   const prompt = useRef<PromptBarHandle>(null);
   const active = chat.activeConversation;
@@ -175,6 +177,9 @@ function ChatApp({ client, customer, note, onSignOut }: ChatAppProps) {
             canSubmit={!active?.needsTurns}
             onSend={chat.sendMessage}
             onStop={stop}
+            models={models}
+            model={selectedModel}
+            onModelChange={selectModel}
           />
           <p className="composer__note">{note}</p>
         </div>

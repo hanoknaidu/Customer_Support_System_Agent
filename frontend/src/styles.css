@@ -645,6 +645,10 @@ ul {
 }
 .prompt__input::placeholder {
   color: var(--ink-3);
+  /* One line: beside the model picker on phones the full hint would wrap and clip. */
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .prompt__actions {
@@ -660,6 +664,58 @@ ul {
 }
 .prompt__count[data-full] {
   color: var(--danger);
+}
+
+/* Model picker: a transparent native <select> over a quiet chip, so the platform menu does the work. */
+.model-picker {
+  position: relative;
+  display: inline-flex;
+  min-width: 0;
+  max-width: 13rem;
+}
+.model-picker__chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  height: 32px;
+  padding: 0 6px 0 10px;
+  border-radius: 999px;
+  font-size: var(--text-sm);
+  font-weight: 500;
+  color: var(--ink-2);
+  transition: background-color 150ms, color 150ms;
+}
+.model-picker__chip svg {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  color: var(--ink-3);
+}
+.model-picker__label {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.model-picker__label--short {
+  display: none;
+}
+.model-picker:hover .model-picker__chip {
+  background: var(--hover);
+  color: var(--ink);
+}
+.model-picker__select {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  opacity: 0;
+  cursor: pointer;
+  font: inherit;
+  font-size: 16px; /* stops iOS zooming in when the menu opens */
+}
+.model-picker:has(.model-picker__select:focus-visible) .model-picker__chip {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 .send-button {
@@ -897,6 +953,15 @@ ul {
   }
   .message__bubble {
     max-width: 88%;
+  }
+  .model-picker {
+    max-width: 8.5rem;
+  }
+  .model-picker__label--full {
+    display: none;
+  }
+  .model-picker__label--short {
+    display: inline;
   }
   .starters {
     grid-template-columns: 1fr;

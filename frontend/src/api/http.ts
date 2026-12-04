@@ -111,6 +111,8 @@ export function customerMessage(err: unknown): string {
         return "The assistant took too long to respond.";
       case "RATE_LIMITED":
         return `You're sending messages quickly. Please wait ${err.retryAfterS ?? "a few"} seconds.`;
+      case "MODEL_NOT_AVAILABLE":
+        return "That model isn't available right now. Choose another model and try again.";
       case "SESSION_NOT_FOUND":
         return "This conversation is no longer available.";
       case "INTERNAL_ERROR":

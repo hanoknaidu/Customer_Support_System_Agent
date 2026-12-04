@@ -34,6 +34,8 @@ class LLMClient(Protocol):
 
     def models(self) -> list[ModelSpec]: ...
 
+    def model_options(self) -> list[tuple[ModelSpec, bool]]: ...
+
     def default_model(self) -> ModelSpec | None: ...
 
     def resolve(self, model_id: str | None) -> ModelSpec: ...
@@ -72,6 +74,13 @@ class ModelRouter:
         if self._s.llm_provider == "disabled":
             return []
         return [m for m in self._enabled if self._configured.get(m.provider)]
+
+    def model_options(self) -> list[tuple[ModelSpec, bool]]:
+        """Every model enabled in ``LLM_MODELS``, paired with whether it can run now (its provider has a
+        key). The picker shows the keyless ones disabled; :meth:`resolve` still rejects them."""
+        if self._s.llm_provider == "disabled":
+            return []
+        return [(m, bool(self._configured.get(m.provider))) for m in self._enabled]
 
     def default_model(self) -> ModelSpec | None:
         models = self.models()
