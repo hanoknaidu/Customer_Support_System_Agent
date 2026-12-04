@@ -21,8 +21,8 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from app.core.logging import get_logger
-from app.kb.embeddings import Embedder
-from app.kb.knowledge_base import KnowledgeBase
+from app.harness.rag.embeddings import Embedder
+from app.harness.rag.knowledge_base import KnowledgeBase
 from app.models.kb import EMBEDDING_DIM, KbChunk
 
 log = get_logger(__name__)

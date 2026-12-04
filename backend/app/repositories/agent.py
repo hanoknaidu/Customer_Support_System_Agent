@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Sequence
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
 import sqlalchemy as sa
 from sqlalchemy.dialects.postgresql import distinct_on
@@ -27,7 +27,8 @@ class AgentRepository(Repository):
         return await self.session.get(AgentSession, session_id, populate_existing=True)
 
     async def create_session(self, session_id: str, customer_id: int) -> AgentSession:
-        obj = AgentSession(session_id=session_id, customer_id=customer_id)
+        # App clock, like release_run_slot: mixing in the DB's now() let a newer session sort as older.
+        obj = AgentSession(session_id=session_id, customer_id=customer_id, last_activity_at=datetime.now(UTC))
         self.session.add(obj)
         await self.session.flush()
         return obj
@@ -91,6 +92,25 @@ class AgentRepository(Repository):
                 .order_by(AgentMessage.created_at.desc()).limit(limit))
         return list(reversed((await self.session.scalars(stmt)).all()))
 
+    async def messages_after(self, session_id: str, through_id: uuid.UUID | None, limit: int) -> list[AgentMessage]:
+        """The latest ``limit`` messages not yet covered by the session's history summary, oldest first."""
+        stmt = sa.select(AgentMessage).where(AgentMessage.session_id == session_id)
+        if through_id is not None:
+            cutoff = sa.select(AgentMessage.created_at).where(AgentMessage.message_id == through_id).scalar_subquery()
+            stmt = stmt.where(AgentMessage.created_at > cutoff)
+        stmt = stmt.order_by(AgentMessage.created_at.desc(), AgentMessage.message_id.desc()).limit(limit)
+        return list(reversed((await self.session.scalars(stmt)).all()))
+
+    async def save_history_summary(self, session_id: str, *, expected_through: uuid.UUID | None, summary: str,
+                                   through_id: uuid.UUID, turns: int) -> bool:
+        """Optimistic write: only applies if no other writer moved the summary since it was read."""
+        result = await self.session.execute(
+            sa.update(AgentSession)
+            .where(AgentSession.session_id == session_id,
+                   AgentSession.summary_through_message_id.is_not_distinct_from(expected_through))
+            .values(history_summary=summary, summary_through_message_id=through_id, summary_turns=turns))
+        return result.rowcount == 1
+
     async def list_messages(self, session_id: str, page: int, page_size: int) -> tuple[Sequence[sa.Row], int]:
         stmt = (sa.select(AgentMessage).where(AgentMessage.session_id == session_id)
                 .order_by(AgentMessage.created_at, AgentMessage.message_id))
@@ -112,6 +132,14 @@ class AgentRepository(Repository):
         stmt = (sa.select(AgentRun).where(AgentRun.session_id == session_id)
                 .order_by(AgentRun.started_at).limit(limit))
         return (await self.session.scalars(stmt)).all()
+
+    async def add_run_usage(self, run_id: uuid.UUID, *, input_tokens: int, output_tokens: int,
+                            cost_usd: float) -> None:
+        """Post-run model calls (history summary): add their usage to the run that triggered them."""
+        await self.session.execute(sa.update(AgentRun).where(AgentRun.run_id == run_id).values(
+            llm_calls=AgentRun.llm_calls + 1, input_tokens=AgentRun.input_tokens + input_tokens,
+            output_tokens=AgentRun.output_tokens + output_tokens,
+            cost_usd=sa.func.coalesce(AgentRun.cost_usd, 0) + cost_usd))
 
     async def update_run(self, run_id: uuid.UUID, **values) -> None:
         await self.session.execute(sa.update(AgentRun).where(AgentRun.run_id == run_id).values(**values))

@@ -11,7 +11,8 @@ FROM python:3.12-slim AS runtime
 RUN useradd --create-home --uid 10001 app
 WORKDIR /app
 COPY --from=builder /app/.venv /app/.venv
-# Bake the local embedding model into the image: containers never download it at runtime.
+# The default embeddings come from the host's Ollama (KB_EMBEDDING_PROVIDER=ollama). The fastembed
+# alternative is baked in, so containers never download it at runtime.
 ENV FASTEMBED_CACHE_PATH=/app/.cache/fastembed
 RUN /app/.venv/bin/python -c "from fastembed import TextEmbedding; TextEmbedding('BAAI/bge-small-en-v1.5')" \
  && chown -R app:app /app/.cache

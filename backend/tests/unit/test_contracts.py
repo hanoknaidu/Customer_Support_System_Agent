@@ -8,9 +8,9 @@ import re
 import pytest
 import yaml
 
-from app.agent.actions import ACTION_HTTP
-from app.agent.tools.registry import TOOLS, tool_definitions
-from app.kb.knowledge_base import KnowledgeBase
+from app.harness.actions import ACTION_HTTP
+from app.harness.rag.knowledge_base import KnowledgeBase
+from app.harness.tools.registry import TOOLS, tool_definitions
 from app.main import create_app
 from tests.conftest import ROOT, make_settings
 
@@ -124,7 +124,7 @@ def test_tool_list_is_deterministic_for_prompt_caching():
 
 def test_published_tool_inventory_matches_the_registry():
     """docs/AGENT_TOOL_INVENTORY.json is what every model call carries; regenerate it on change:
-    python -c "import json; from app.agent.tools.registry import tool_definitions as t; print(json.dumps(t(), indent=2))"
+    python -c "import json; from app.harness.tools.registry import tool_definitions as t; print(json.dumps(t(), indent=2))"
     """
     published = json.loads((ROOT / "docs" / "AGENT_TOOL_INVENTORY.json").read_text())
     assert published == tool_definitions()
@@ -141,7 +141,7 @@ def test_every_tool_route_is_a_real_route_with_the_right_method():
 
 
 def test_plans_only_call_declared_routes():
-    from app.agent.tools import registry as R
+    from app.harness.tools import registry as R
 
     samples = {
         "find_orders": [R.FindOrdersArgs(status="delivered", placed_from="2026-11-01")],
@@ -166,7 +166,7 @@ def test_plans_only_call_declared_routes():
 
 
 def test_audited_reads_are_opt_in():
-    from app.agent.tools.registry import TOOLS_BY_NAME, GetOrderArgs
+    from app.harness.tools.registry import TOOLS_BY_NAME, GetOrderArgs
 
     paths = {c.path for c in TOOLS_BY_NAME["get_order"].plan(GetOrderArgs(order_number="ORD-1001").model_dump())}
     assert not any(p.endswith(("/payment", "/invoice")) for p in paths)
@@ -175,7 +175,7 @@ def test_audited_reads_are_opt_in():
 def test_eligibility_requires_a_reason_for_refund_and_return():
     from pydantic import ValidationError
 
-    from app.agent.tools.registry import CheckEligibilityArgs
+    from app.harness.tools.registry import CheckEligibilityArgs
 
     with pytest.raises(ValidationError):
         CheckEligibilityArgs(order_number="ORD-100001", action="refund")

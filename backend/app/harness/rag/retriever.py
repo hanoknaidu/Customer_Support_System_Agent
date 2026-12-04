@@ -17,8 +17,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import Settings
 from app.core.logging import get_logger
-from app.kb.embeddings import Embedder, embed_query
-from app.kb.knowledge_base import KnowledgeBase
+from app.harness.rag.embeddings import Embedder, embed_query
+from app.harness.rag.knowledge_base import KnowledgeBase
 from app.models.kb import KbChunk
 
 log = get_logger(__name__)

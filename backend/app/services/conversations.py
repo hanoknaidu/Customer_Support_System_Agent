@@ -1,7 +1,7 @@
 """Conversation management for the frontend: list, create, close, and pre-flight checks for a chat turn.
 
 A conversation is an ``agent_sessions`` row. This module only manages the conversation records; replies
-still come from :class:`app.agent.service.AgentService`, which it never reaches into.
+still come from :class:`app.harness.service.AgentService`, which it never reaches into.
 """
 
 from __future__ import annotations

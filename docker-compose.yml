@@ -51,6 +51,9 @@ services:
       DATABASE_URL: postgresql+asyncpg://support:support@db:5432/support
       KB_PATH: /app/_KB
       SOURCE_SQLITE_PATH: /app/_DB/ecommerce.db
+      OLLAMA_BASE_URL: http://host.docker.internal:11434
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     depends_on:
       db:
         condition: service_healthy
@@ -66,6 +69,14 @@ services:
       DATABASE_URL: postgresql+asyncpg://support:support@db:5432/support
       REDIS_URL: redis://redis:6379/0
       KB_PATH: /app/_KB
+      # Decision log (docs/AGENT_HARNESS_PLAN.md §6): readable on the host at backend/var/decision_log.md.
+      AGENT_DECISION_LOG_PATH: /app/var/decision_log.md
+      # RAG embeddings: the host's Ollama (`ollama pull nomic-embed-text`).
+      OLLAMA_BASE_URL: http://host.docker.internal:11434
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ./backend/var:/app/var
     ports:
       - "8100:8000"
     depends_on:

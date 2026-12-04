@@ -10,7 +10,7 @@ Kinds:
 * ``write_low_risk``  opens a ticket / escalation. No money moves; no confirmation needed.
 * ``proposal``        refund, return, cancellation, credit. Runs the eligibility check and records a
                       *pending action*; nothing executes until the customer confirms
-                      (``app/agent/actions.py``).
+                      (``app/harness/actions.py``).
 
 The model never passes a customer id: ``{me}`` in a path is bound to the authenticated customer.
 """

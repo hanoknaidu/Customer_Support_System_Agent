@@ -1,5 +1,6 @@
-"""The model gateway and both provider adapters, exercised offline: the real SDKs serialize our
-requests, a mock transport captures the wire body and returns canned provider responses."""
+"""The model gateway and its LangChain adapter, exercised offline for both providers: LangChain and
+the real SDKs serialize our requests, a mock transport captures the wire body and returns canned
+provider responses. The request bodies match the earlier direct-SDK adapters."""
 
 from __future__ import annotations
 
@@ -10,11 +11,10 @@ import httpx2
 import openai
 import pytest
 
-from app.agent.llm import CATALOG_BY_ID, LLMError, LLMGateway, LLMResponse, ModelNotAvailableError
-from app.agent.llm.anthropic_adapter import FALLBACK_BETA, AnthropicAdapter
-from app.agent.llm.openai_adapter import OpenAIAdapter
-from app.agent.prompts import build_system_prompt
-from app.agent.tools.registry import tool_definitions
+from app.harness.gateway import CATALOG_BY_ID, LLMError, LLMGateway, LLMResponse, ModelNotAvailableError
+from app.harness.gateway.langchain_adapter import FALLBACK_BETA, LangChainAdapter
+from app.harness.prompts import build_system_prompt
+from app.harness.tools.registry import tool_definitions
 from tests.conftest import make_settings
 
 SONNET, OPUS, SOL = CATALOG_BY_ID["claude-sonnet-5-5"], CATALOG_BY_ID["claude-opus-5-5"], CATALOG_BY_ID["gpt-6.2-sol"]
@@ -50,12 +50,10 @@ def _anthropic_msg(content: list[dict], stop_reason: str = "end_turn") -> dict:
                       "cache_creation_input_tokens": 0}}
 
 
-def _anthropic(handler, **settings) -> tuple[AnthropicAdapter, list[dict]]:
+def _anthropic(handler, **settings) -> tuple[LangChainAdapter, list[dict]]:
     seen: list[dict] = []
-    adapter = AnthropicAdapter(make_settings(llm_max_retries=0, **settings))
-    adapter._client = anthropic.AsyncAnthropic(
-        api_key="sk-test", max_retries=0,
-        http_client=anthropic.DefaultAsyncHttpxClient(transport=httpx2.MockTransport(_capture(handler, seen))))
+    http = anthropic.DefaultAsyncHttpxClient(transport=httpx2.MockTransport(_capture(handler, seen)))
+    adapter = LangChainAdapter("anthropic", make_settings(llm_max_retries=0, **settings), http_client=http)
     return adapter, seen
 
 
@@ -73,34 +71,44 @@ async def test_anthropic_request_shape_and_tool_use_parsing():
     assert body["model"] == "claude-sonnet-5-5" and body["output_config"] == {"effort": "medium"}
     assert "fallbacks" not in body and FALLBACK_BETA not in seen[0]["headers"].get("anthropic-beta", "")
     assert body["system"][0]["cache_control"] == {"type": "ephemeral"} and body["cache_control"] == {"type": "ephemeral"}
-    assert "temperature" not in body and "tool_choice" not in body
+    assert "temperature" not in body and "tool_choice" not in body and "thinking" not in body  # as before
     assert len(body["tools"]) == 13 and all(t["strict"] is True for t in body["tools"])
     roles = [m["role"] for m in body["messages"]]
     assert roles == ["user", "assistant", "user", "system", "assistant", "user"]
     assert body["messages"][4]["content"][0]["type"] == "tool_use"
     assert body["messages"][5]["content"][0] == {"type": "tool_result", "tool_use_id": "call_1",
-                                                  "content": '{"status":"shipped"}'}
+                                                  "content": '{"status":"shipped"}', "is_error": False}
 
     assert resp.stop_reason == "tool_use" and resp.provider == "anthropic" and resp.tool_uses[0]["id"] == "toolu_1"
-    assert resp.usage.cache_read_tokens == 9000 and resp.raw_content[0].type == "thinking"  # replayed unchanged
+    assert (resp.usage.input_tokens, resp.usage.cache_read_tokens, resp.usage.output_tokens) == (1200, 9000, 80)
+    assert resp.raw_content.content[0]["type"] == "thinking"  # replayed unchanged
+    assert seen[0]["url"].endswith("/v1/messages")
 
 
 async def test_anthropic_replays_its_own_raw_content_and_can_inline_context():
-    adapter, seen = _anthropic(lambda r: httpx2.Response(200, json=_anthropic_msg([{"type": "text", "text": "ok"}])),
-                               llm_system_messages=False)
     raw = [{"type": "thinking", "thinking": "", "signature": "sig"},
-           {"type": "tool_use", "id": "toolu_9", "name": "get_account", "input": {}}]
-    messages = [{"role": "user", "content": "balance?"}, {"role": "context", "content": "ctx"},
-                {"role": "assistant", "content": "", "tool_calls": [{"id": "toolu_9", "name": "get_account", "input": {}}],
-                 "provider": "anthropic", "raw": raw},
-                {"role": "tool", "results": [{"tool_call_id": "toolu_9", "name": "get_account", "content": "{}",
-                                              "is_error": True}]}]
+           {"type": "tool_use", "id": "toolu_9", "name": "get_account", "input": {}},
+           {"type": "tool_use", "id": "toolu_10", "name": "get_order", "input": {"order_number": "ORD-1"}}]
+    replies = [_anthropic_msg(raw, stop_reason="tool_use"), _anthropic_msg([{"type": "text", "text": "ok"}])]
+    adapter, seen = _anthropic(lambda r: httpx2.Response(200, json=replies[len(seen) - 1]), llm_system_messages=False)
+    messages = [{"role": "user", "content": "balance?"}, {"role": "context", "content": "ctx"}]
+    first = await adapter.complete(spec=SONNET, purpose="agent", system="s", messages=messages,
+                                   tools=tool_definitions(), max_tokens=100, effort="low")
+    messages += [{"role": "assistant", "content": "", "tool_calls": first.tool_uses, "provider": "anthropic",
+                  "raw": first.raw_content},
+                 {"role": "tool", "results": [
+                     {"tool_call_id": "toolu_9", "name": "get_account", "content": "{}", "is_error": True},
+                     {"tool_call_id": "toolu_10", "name": "get_order", "content": "{}", "is_error": False}]}]
     await adapter.complete(spec=SONNET, purpose="agent", system="s", messages=messages, tools=tool_definitions(),
                            max_tokens=100, effort="low")
-    msgs = seen[0]["body"]["messages"]
+    msgs = seen[1]["body"]["messages"]
     assert [m["role"] for m in msgs] == ["user", "assistant", "user"]  # context folded into the user turn
     assert "<platform_context>" in msgs[0]["content"][1]["text"]
-    assert msgs[1]["content"] == raw and msgs[2]["content"][0]["is_error"] is True
+    assert msgs[1]["content"][0] == {"type": "thinking", "thinking": "", "signature": "sig"}  # replayed unchanged
+    assert [b["id"] for b in msgs[1]["content"][1:]] == ["toolu_9", "toolu_10"]
+    results = msgs[2]["content"]  # parallel results in one user turn, each with its own error flag
+    assert [r["tool_use_id"] for r in results] == ["toolu_9", "toolu_10"]
+    assert results[0]["is_error"] is True and not results[1].get("is_error")
 
 
 async def test_anthropic_refusal_fallback_only_when_enabled():
@@ -148,12 +156,10 @@ def _openai_response(output: list[dict], *, status: str = "completed", incomplet
                       "output_tokens_details": {"reasoning_tokens": 10}, "total_tokens": 3050}}
 
 
-def _openai(handler, **settings) -> tuple[OpenAIAdapter, list[dict]]:
+def _openai(handler, **settings) -> tuple[LangChainAdapter, list[dict]]:
     seen: list[dict] = []
-    adapter = OpenAIAdapter(make_settings(llm_max_retries=0, **settings))
-    adapter._client = openai.AsyncOpenAI(
-        api_key="sk-test", max_retries=0,
-        http_client=openai.DefaultAsyncHttpxClient(transport=httpx2.MockTransport(_capture(handler, seen))))
+    http = openai.DefaultAsyncHttpxClient(transport=httpx2.MockTransport(_capture(handler, seen)))
+    adapter = LangChainAdapter("openai", make_settings(llm_max_retries=0, **settings), http_client=http)
     return adapter, seen
 
 
@@ -194,16 +200,24 @@ async def test_openai_replays_reasoning_items_and_maps_stop_reasons():
     assert seen[0]["body"]["reasoning"] == {"effort": "xhigh"}
 
     raw = [{"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "enc"},
-           {"type": "function_call", "id": "fc_1", "call_id": "call_2", "name": "get_account", "arguments": "{}"}]
+           {"type": "function_call", "id": "fc_1", "call_id": "call_2", "name": "get_account", "arguments": "{}",
+            "status": "completed"}]
+    adapter, seen = _openai(lambda r: httpx2.Response(200, json=_openai_response(raw if len(seen) == 1 else [msg])))
+    first = await adapter.complete(spec=SOL, purpose="agent", system="s", messages=[{"role": "user", "content": "x"}],
+                                   tools=tool_definitions(), max_tokens=10, effort="low")
     messages = [{"role": "user", "content": "x"},
-                {"role": "assistant", "content": "", "tool_calls": [{"id": "call_2", "name": "get_account", "input": {}}],
-                 "provider": "openai", "raw": raw},
+                {"role": "assistant", "content": "", "tool_calls": first.tool_uses, "provider": "openai",
+                 "raw": first.raw_content},
                 {"role": "tool", "results": [{"tool_call_id": "call_2", "name": "get_account", "content": "{}",
                                               "is_error": False}]}]
     await adapter.complete(spec=SOL, purpose="agent", system="s", messages=messages, tools=tool_definitions(),
                            max_tokens=10, effort="low", tool_choice_none=True)
     body = seen[1]["body"]
-    assert body["input"][1:3] == raw and body["tool_choice"] == "none"
+    items = body["input"][1:4]  # reasoning replayed before its call, then the paired output
+    assert items[0]["type"] == "reasoning" and items[0]["encrypted_content"] == "enc"
+    assert (items[1]["type"], items[1]["call_id"]) == ("function_call", "call_2")
+    assert (items[2]["type"], items[2]["call_id"]) == ("function_call_output", "call_2")
+    assert body["tool_choice"] == "none"
 
     refusal = {"type": "message", "id": "m", "role": "assistant", "status": "completed",
                "content": [{"type": "refusal", "refusal": "I can't help with that."}]}
@@ -272,17 +286,21 @@ def test_gateway_default_falls_back_to_first_available_and_reports_unavailable()
     assert exc.value.code == "AGENT_UNAVAILABLE"
 
 
-def test_missing_openai_key_hides_openai_models_without_breaking_startup(monkeypatch):
+async def test_missing_openai_key_hides_openai_models_without_breaking_startup(monkeypatch):
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
-    adapter = OpenAIAdapter(make_settings(openai_api_key=None))
+    adapter = LangChainAdapter("openai", make_settings(openai_api_key=None))
     assert adapter.configured is False
+    with pytest.raises(LLMError) as exc:
+        await adapter.complete(spec=SOL, purpose="agent", system="s", messages=[{"role": "user", "content": "x"}],
+                               tools=None, max_tokens=10, effort="low")
+    assert exc.value.code == "LLM_NOT_CONFIGURED"
 
 
 async def test_missing_anthropic_credentials_are_reported_not_crashed(monkeypatch, tmp_path):
     for var in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_PROFILE", "ANTHROPIC_FEDERATION_RULE_ID"):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setenv("HOME", str(tmp_path))
-    adapter = AnthropicAdapter(make_settings(anthropic_api_key=None))
+    adapter = LangChainAdapter("anthropic", make_settings(anthropic_api_key=None))
     assert adapter.configured is False
     with pytest.raises(LLMError) as exc:
         await adapter.complete(spec=SONNET, purpose="agent", system="s", messages=[{"role": "user", "content": "x"}],

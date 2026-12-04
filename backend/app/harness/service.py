@@ -1,4 +1,9 @@
-"""Agent orchestration service behind the Agentic APIs: chat turns and action confirmations."""
+"""Agent orchestration service behind the Agentic APIs: chat turns and action confirmations.
+
+This is the API layer -> harness boundary (docs/AGENT_HARNESS_PLAN.md §3): it builds one
+:class:`AgentInput` per message, with the history read from the database. After every run it
+writes the decision log entry and, off the reply path, rolls the chat-history summary forward.
+"""
 
 from __future__ import annotations
 
@@ -10,15 +15,6 @@ from datetime import UTC, datetime
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.agent import guardrails
-from app.agent.actions import ActionManager
-from app.agent.graph import RunDeps, StopReason, finalize, recursion_limit
-from app.agent.llm import LLMClient, ModelSpec
-from app.agent.prompts import build_system_prompt
-from app.agent.recorder import RunRecorder
-from app.agent.tools.client import ToolApiClient
-from app.agent.tools.executor import ToolExecutor
-from app.agent.tools.registry import tool_definitions
 from app.core.config import Settings
 from app.core.context import get_request_id
 from app.core.errors import ConflictError, ForbiddenError, NotFoundError, UpstreamUnavailableError
@@ -26,7 +22,20 @@ from app.core.logging import get_logger
 from app.core.metrics import AGENT_RUN_LATENCY, AGENT_RUNS
 from app.core.security import Principal, Role, TokenService
 from app.domain import enums as E
-from app.models import AgentPendingAction, AgentRun, AgentSession
+from app.harness import guardrails
+from app.harness.actions import ActionManager
+from app.harness.context.history import ConversationHistory, group_turns, roll_plan
+from app.harness.context.summarizer import HISTORY_SYSTEM, SummaryError, summarize, transcript
+from app.harness.contract import AgentInput
+from app.harness.decision_log import DecisionLog, RunEntry
+from app.harness.gateway import LLMClient, ModelSpec
+from app.harness.graph import RunDeps, StopReason, finalize, recursion_limit
+from app.harness.prompts import build_system_prompt
+from app.harness.recorder import RunRecorder
+from app.harness.tools.client import ToolApiClient
+from app.harness.tools.executor import ToolExecutor
+from app.harness.tools.registry import tool_definitions
+from app.models import AgentMessage, AgentPendingAction, AgentRun, AgentSession
 from app.repositories.agent import AgentRepository
 from app.schemas.agent import (
     ChatRequest,
@@ -53,6 +62,7 @@ class _Run:
     model: ModelSpec | None = None
     iterations: int = 0
     stop_reason: str | None = None
+    request: str = ""
 
 
 class AgentService:
@@ -62,6 +72,19 @@ class AgentService:
             session_factory, settings, llm, tool_client, tokens, graph)
         self.system_prompt = build_system_prompt(settings)
         self.tools_schema = tool_definitions()
+        self.decision_log = DecisionLog(settings.agent_decision_log_path)
+        self._background: set[asyncio.Task] = set()
+
+    # ------------------------------------------------------------------------------ background
+    def _spawn(self, coro) -> None:
+        task = asyncio.create_task(coro)
+        self._background.add(task)
+        task.add_done_callback(self._background.discard)
+
+    async def drain(self, wait_s: float | None = None) -> None:
+        """Wait for post-run work (history summaries). Used at shutdown and by tests."""
+        if self._background:
+            await asyncio.wait(set(self._background), timeout=wait_s)
 
     # ------------------------------------------------------------------------------ helpers -
     @staticmethod
@@ -127,6 +150,16 @@ class AgentService:
                                         messages_added=r.messages_added, now=self._now())
         AGENT_RUNS.labels(status.value).inc()
         AGENT_RUN_LATENCY.observe(duration / 1000)
+        if self.decision_log.enabled:
+            pad = r.recorder.scratchpad
+            pad.exit.setdefault("stop_reason", r.stop_reason or error_code)
+            pad.exit.setdefault("iterations", r.iterations)
+            await self.decision_log.write_run(RunEntry(
+                run_id=r.run.run_id, started=r.run.started_at, session_id=r.session.session_id,
+                trigger=r.run.trigger.value, model=r.recorder.model or (r.model.id if r.model else None),
+                request=r.request, status=status.value, scratchpad=pad, llm_calls=r.recorder.llm_calls,
+                tool_calls=len(r.recorder.tools_used), input_tokens=u.input_tokens, output_tokens=u.output_tokens,
+                duration_ms=duration))
         return duration
 
     async def _release_after_crash(self, r: _Run, exc: BaseException) -> None:
@@ -189,7 +222,7 @@ class AgentService:
         async with self.sf() as s:
             repo = AgentRepository(s)
             pending = list(await repo.pending_actions(session.session_id, now))
-            history_rows = await repo.recent_messages(session.session_id, self.s.agent_history_messages)
+            history, history_rows = await self._load_history(repo, session.session_id)
 
         # Deterministic confirmation by text: an unambiguous yes/no with exactly one pending action.
         if len(pending) == 1 and guardrails.is_affirmative(req.message):
@@ -197,14 +230,13 @@ class AgentService:
         if len(pending) == 1 and guardrails.is_negative(req.message):
             return await self._decide(principal, session, pending[0].action_id, confirm=False, user_text=req.message)
 
-        history = [{"role": m.role.value, "content": m.content} for m in history_rows]
-        while history and history[0]["role"] != "user":
-            history.pop(0)
         prior_flags = next((m.metadata_.get("flags", []) for m in reversed(history_rows)
                             if m.role == E.ChatRole.USER), [])
 
         r = await self._start_run(session, E.RunTrigger.CHAT)
-        r.model = model
+        r.model, r.request = model, req.message
+        agent_input = AgentInput(message=req.message, conversation_id=session.session_id, model=model,
+                                 customer_id=customer_id, history=history)
         user_msg_id: dict[str, uuid.UUID] = {}
         try:
             actions, read_token = self._actions(r, customer_id, now)
@@ -222,7 +254,7 @@ class AgentService:
                 allowed_emails={self.s.support_email.lower()})
             try:
                 state = await asyncio.wait_for(
-                    self.graph.ainvoke({"user_message": req.message, "history": history},
+                    self.graph.ainvoke({"input": agent_input},
                                        config={"configurable": {"deps": deps},
                                                "recursion_limit": recursion_limit(self.s)}),
                     timeout=self.s.agent_run_timeout_s)
@@ -256,8 +288,82 @@ class AgentService:
                 raise UpstreamUnavailableError("The assistant took too long to respond. Please try again.",
                                                code="AGENT_TIMEOUT") from exc
             raise
+        self._spawn(self._roll_history(r, model))
         return self._response(r, status=status, reply=reply, intent=intent, duration=duration,
                               pending=pending_action, escalation=executor.escalation)
+
+    # ------------------------------------------------------------------------------ history -
+    async def _load_history(self, repo: AgentRepository,
+                            session_id: str) -> tuple[ConversationHistory, list[AgentMessage]]:
+        """Stored summary + the unsummarized tail (capped by AGENT_HISTORY_MESSAGES), read fresh."""
+        fresh = await repo.get_session(session_id)
+        through = fresh.summary_through_message_id if fresh else None
+        rows = await repo.messages_after(session_id, through, self.s.agent_history_messages)
+        history = ConversationHistory(summary=fresh.history_summary if fresh else None,
+                                      summarized_turns=fresh.summary_turns if fresh else 0,
+                                      turns=group_turns(rows), summary_through_id=through)
+        return history, rows
+
+    def _model_from(self, rows: list[AgentMessage]) -> ModelSpec | None:
+        for m in reversed(rows):
+            model_id = (m.metadata_ or {}).get("model")
+            if model_id:
+                try:
+                    return self.llm.resolve(model_id)
+                except Exception:  # noqa: BLE001 - model since disabled: skip the roll
+                    return None
+        return None
+
+    async def _roll_history(self, r: _Run, model: ModelSpec | None) -> None:
+        """Compress trigger 1, after the run: fold all but the last K turns into the rolling summary.
+
+        Off the reply path (Q7), so it adds no latency and a failure never touches a live answer;
+        the next message then just reads the stored summary.
+        """
+        s = self.s
+        session_id = r.session.session_id
+        try:
+            async with self.sf() as db:
+                history, rows = await self._load_history(AgentRepository(db), session_id)
+            plan = roll_plan(history, limit=s.agent_history_turn_limit, keep=s.agent_history_verbatim_turns)
+            if plan is None:
+                return
+            model = model or self._model_from(rows)
+            if model is None:
+                return
+            first, last = history.summarized_turns + 1, plan.new_turn_count
+            span = f"turn {last}" if first == last else f"turns {first}-{last}"
+            label = f"{span} folded into the summary; last {len(history.turns) - len(plan.fold)} kept verbatim"
+            try:
+                res = await summarize(self.llm, model, purpose="summarize_history", system=HISTORY_SYSTEM,
+                                      previous=history.summary, body=transcript(plan.fold),
+                                      max_tokens=s.agent_summary_max_tokens)
+            except SummaryError as exc:
+                await r.recorder.step(E.StepType.DECISION, "history_summary_failed", E.StepStatus.ERROR,
+                                      summary=f"{exc}: summary not updated; the next message falls back to truncation",
+                                      data={"model": model.id})
+                await self.decision_log.write_note(r.run.run_id, r.run.started_at, "history summary failed (post-run)",
+                                                   f"{exc}. The next message keeps the last turns verbatim and "
+                                                   "truncates older ones.")
+                return
+            async with self.sf() as db, db.begin():
+                repo = AgentRepository(db)
+                saved = await repo.save_history_summary(
+                    session_id, expected_through=history.summary_through_id, summary=res.text,
+                    through_id=plan.through_id, turns=plan.new_turn_count)
+                await repo.add_run_usage(r.run.run_id, input_tokens=res.usage.input_tokens + res.usage.cache_read_tokens,
+                                         output_tokens=res.usage.output_tokens, cost_usd=model.cost_usd(res.usage))
+            await r.recorder.step(E.StepType.DECISION, "history_summary_rolled",
+                                  E.StepStatus.SUCCESS if saved else E.StepStatus.SKIPPED,
+                                  summary=label if saved else "another writer updated the summary first; kept theirs",
+                                  data={"model": model.id, "summary_turns": plan.new_turn_count,
+                                        "summary_tokens_est": len(res.text) // 3, "usage": res.usage.__dict__},
+                                  duration_ms=res.duration_ms)
+            if saved:
+                await self.decision_log.write_note(r.run.run_id, r.run.started_at, "history summary rolled (post-run)",
+                                                   f"{label} (model {model.id}, {res.duration_ms} ms).")
+        except Exception:  # noqa: BLE001 - background work must never surface to the customer
+            log.exception("history_roll_failed", session_id=session_id)
 
     # ------------------------------------------------------------------------------ confirm -
     async def confirm(self, principal: Principal, session_id: str, action_id: uuid.UUID) -> ChatResponse:
@@ -298,6 +404,8 @@ class AgentService:
         r = await self._start_run(session, E.RunTrigger.CONFIRMATION)
         try:
             text = user_text or ("[Confirmed: " if confirm else "[Declined: ") + action.summary[:200] + "]"
+            r.request = text
+            r.recorder.scratchpad.request_name = "confirm_action" if confirm else "decline_action"
             user_id = await self._add_message(r, E.ChatRole.USER, guardrails.check_input(text).sanitized,
                                               {"action_id": str(action_id), "decision": "confirm" if confirm else "decline"})
             await r.recorder.step(E.StepType.CONFIRMATION, "customer_confirmed" if confirm else "customer_declined",
@@ -339,5 +447,6 @@ class AgentService:
         except Exception as exc:
             await self._release_after_crash(r, exc)
             raise
+        self._spawn(self._roll_history(r, None))
         return self._response(r, status=run_status, reply=reply, intent=None, duration=duration, pending=None,
                               escalation=escalation)

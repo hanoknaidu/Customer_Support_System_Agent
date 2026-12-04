@@ -1,6 +1,7 @@
 """Shared call wrapper: circuit breaker + mapping of SDK exceptions to typed :class:`LLMError` codes.
 
-The Anthropic and OpenAI SDKs expose the same exception names, so one mapping serves both.
+The Anthropic and OpenAI SDKs expose the same exception names, so one mapping serves both. LangChain
+re-raises SDK exceptions (its own error classes subclass them), so the mapping still applies.
 """
 
 from __future__ import annotations
@@ -8,10 +9,10 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable
 from typing import Any, TypeVar
 
-from app.agent.llm.base import LLMError
 from app.core.logging import get_logger
 from app.core.metrics import LLM_REQUESTS
 from app.core.resilience import CircuitBreaker, CircuitOpenError
+from app.harness.gateway.base import LLMError
 
 log = get_logger(__name__)
 T = TypeVar("T")

@@ -52,16 +52,22 @@ class Settings(BaseSettings):
     # --- knowledge base + retrieval ---------------------------------------------------------
     kb_path: Path = _REPO_ROOT / "_KB"
     kb_default_top_k: int = 5
-    # "fastembed": local ONNX embeddings (no key, nothing leaves the host). "none": BM25 only.
-    kb_embedding_provider: Literal["fastembed", "none"] = "fastembed"
-    kb_embedding_model: str = "BAAI/bge-small-en-v1.5"
-    kb_embedding_dim: int = 384
+    # Local embeddings only (no key, nothing leaves the host). "ollama": a local Ollama server, via
+    # LangChain. "fastembed": in-process ONNX. "none": BM25 only. The dimension must match the
+    # kb_chunks.embedding column (768); another size needs a migration and a re-ingest.
+    kb_embedding_provider: Literal["ollama", "fastembed", "none"] = "ollama"
+    kb_embedding_model: str = "nomic-embed-text"
+    kb_embedding_dim: int = 768
+    # Docker reaches the host's Ollama at http://host.docker.internal:11434 (set in docker-compose).
+    ollama_base_url: str = "http://localhost:11434"
+    kb_embedding_timeout_s: float = 10.0  # on timeout or error, retrieval falls back to BM25
     kb_candidates: int = 30  # per method, before fusion
     # Relevance gate: below it a search returns no results ("no policy found") instead of noise.
-    # Cosine similarity when vectors are available, BM25 score otherwise. Calibrated 2026-11-26 on 30
-    # in-scope and 15 off-topic questions: in-scope min 0.565, so 0.55 rejects none of them and 8 of
-    # the 15 off-topic ones. The two overlap, so declining out-of-scope requests stays the prompt's job.
-    kb_min_similarity: float = 0.55
+    # Cosine similarity when vectors are available, BM25 score otherwise. Model-specific. Recalibrated
+    # 2026-12-04 for nomic-embed-text on 54 in-scope questions (_KB/_eval + AGENT_DESIGN App. B): in-scope
+    # min 0.522, so 0.51 rejects none of them; off-topic questions score 0.50-0.58. The two overlap, so
+    # declining out-of-scope requests stays the prompt's job. (bge-small was calibrated at 0.55.)
+    kb_min_similarity: float = 0.51
     kb_min_bm25_score: float = 5.0
     store_name: str = "ShopNest"
     support_email: str = "support@shopnest.example"
@@ -76,7 +82,7 @@ class Settings(BaseSettings):
 
     # --- LLM gateway ------------------------------------------------------------------------
     # The user picks the model per message (ChatRequest.model). Only models in the built-in catalog
-    # (app/agent/llm/catalog.py) that are listed here AND whose provider has a key can run.
+    # (app/harness/gateway/catalog.py) that are listed here AND whose provider has a key can run.
     llm_provider: Literal["gateway", "disabled"] = "gateway"
     llm_models: Annotated[list[str], NoDecode] = Field(default_factory=lambda: [
         "claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5", "gpt-6.2-sol", "gpt-6-luna"])
@@ -101,7 +107,22 @@ class Settings(BaseSettings):
     agent_max_iterations: int = 10
     agent_max_tool_calls: int = 20
     agent_run_timeout_s: float = 180.0
+    # Safety cap on messages loaded from the DB per run. Compression (below) decides what the model sees.
     agent_history_messages: int = 20
+    # --- context engineering (docs/AGENT_HARNESS_PLAN.md §4) ----------------------------------
+    # Chat history: when a conversation has more than TURN_LIMIT completed turns, the model gets a
+    # rolling summary of the older turns plus the last VERBATIM_TURNS turns word for word.
+    agent_history_turn_limit: int = 5
+    agent_history_verbatim_turns: int = 2
+    # Tool results inside one run: compact older results when tool definitions + results exceed
+    # TOOL_BUDGET_SHARE of the working budget (capped by the model's own window).
+    agent_context_budget_tokens: int = 64_000
+    agent_tool_budget_share: float = 0.20
+    # Output cap per summarizer call. Reasoning/thinking tokens share it, so it is well above the
+    # 150-200 words the prompts ask for; a summary cut off at the cap is rejected, never stored.
+    agent_summary_max_tokens: int = 2_000
+    # Markdown decision log, one entry per run (§6). Unset = off. Contains redacted customer text: keep it local.
+    agent_decision_log_path: Path | None = None
     agent_confirmation_ttl_s: int = 15 * 60
     agent_run_stale_after_s: int = 240  # must exceed agent_run_timeout_s
     # Where the agent reaches the Tool APIs. Unset -> in-process ASGI transport (same HTTP
@@ -139,6 +160,10 @@ class Settings(BaseSettings):
                 raise ValueError("AUTH_DEV_STAFF_LOGIN must be false in production")
         if self.agent_run_stale_after_s <= self.agent_run_timeout_s:
             raise ValueError("AGENT_RUN_STALE_AFTER_S must exceed AGENT_RUN_TIMEOUT_S")
+        if not 1 <= self.agent_history_verbatim_turns < self.agent_history_turn_limit:
+            raise ValueError("AGENT_HISTORY_VERBATIM_TURNS must be at least 1 and below AGENT_HISTORY_TURN_LIMIT")
+        if not 0 < self.agent_tool_budget_share <= 1:
+            raise ValueError("AGENT_TOOL_BUDGET_SHARE must be in (0, 1]")
         if len(self.jwt_secret.get_secret_value()) < 32:
             raise ValueError("JWT_SECRET must be at least 32 characters")
         return self

@@ -10,13 +10,13 @@ from fastapi import APIRouter, Depends, Query, Response
 from fastapi.responses import StreamingResponse
 from sqlalchemy import func, select, text
 
-from app.agent.observability import AgentQueryService
-from app.agent.tools.registry import TOOLS
 from app.api.deps import Authorized, ContainerDep, SessionDep
 from app.core.config import Settings
 from app.core.errors import UpstreamUnavailableError
 from app.core.rate_limit import RedisRateLimiter
 from app.core.security import Principal, Scope
+from app.harness.observability import AgentQueryService
+from app.harness.tools.registry import TOOLS
 from app.models.kb import KbChunk
 from app.schemas.agent import (
     ChatRequest,

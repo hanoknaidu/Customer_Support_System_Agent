@@ -7,10 +7,10 @@ import json
 
 import pytest
 
-from app.agent.llm import LLMError, LLMResponse, Usage
-from app.agent.prompts import LAST_STEP_NOTE
-from app.agent.tools.client import ToolHttpResult
 from app.domain.enums import ToolOutcome
+from app.harness.gateway import LLMError, LLMResponse, Usage
+from app.harness.prompts import LAST_STEP_NOTE
+from app.harness.tools.client import ToolHttpResult
 from tests.conftest import last_tool_result, parallel, say, scalar, tool_call
 
 pytestmark = pytest.mark.db

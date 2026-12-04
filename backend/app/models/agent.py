@@ -35,6 +35,11 @@ class AgentSession(Base):
     active_run_id: Mapped[uuid.UUID | None] = mapped_column(sa.Uuid)
     active_run_started_at: Mapped[datetime | None] = mapped_column(sa.DateTime(timezone=True))
     last_intent: Mapped[str | None] = mapped_column(sa.String(40))
+    # Rolling chat-history summary (docs/AGENT_HARNESS_PLAN.md §4.1): covers every message up to and
+    # including summary_through_message_id, i.e. summary_turns completed turns.
+    history_summary: Mapped[str | None] = mapped_column(sa.Text)
+    summary_through_message_id: Mapped[uuid.UUID | None] = mapped_column(sa.Uuid)
+    summary_turns: Mapped[int] = mapped_column(sa.Integer, nullable=False, server_default="0")
     last_activity_at: Mapped[datetime] = created_at()
     created_at: Mapped[datetime] = created_at()
     updated_at: Mapped[datetime] = updated_at()

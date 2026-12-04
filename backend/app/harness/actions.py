@@ -17,11 +17,11 @@ from typing import Any
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.agent.recorder import RunRecorder, summarize_response
-from app.agent.tools.client import ToolApiClient, ToolHttpResult
 from app.core.config import Settings
 from app.core.security import Scope, TokenService
 from app.domain import enums as E
+from app.harness.recorder import RunRecorder, summarize_response
+from app.harness.tools.client import ToolApiClient, ToolHttpResult
 from app.models import AgentPendingAction
 from app.repositories.agent import AgentRepository
 

@@ -186,7 +186,7 @@ START → guard → prepare → agent ⇄ tools → finalize → END        (ReA
 | `tools` | **Act + observe**: runs every tool call of the turn concurrently and returns all results in **one** message. Validates arguments with Pydantic; invalid input, unknown tools and HTTP errors become error results the model can recover from. An identical repeated read returns the earlier result instead of running again. |
 | `finalize` | Composes the reply for every exit (`completed`, `max_iterations`, `timeout`, `model_unavailable`, `refused`, `invalid_response`), enforces mandatory escalations the model skipped, opens a GUARD-001 handoff when the agent stopped without an answer or a tool failure blocked one, scrubs third-party emails and card data, and sets the run status. |
 
-**Model gateway** (`app/agent/llm/`): a catalog of models (Claude Sonnet, Opus and Haiku 5.5, GPT-6.2 Sol,
+**Model gateway** (`app/harness/gateway/`): a catalog of models (Claude Sonnet, Opus and Haiku 5.5, GPT-6.2 Sol,
 GPT-6 Luna) and one adapter per provider (Anthropic Messages API, OpenAI Responses API) behind one
 provider-neutral interface. Only the selected model is called; there is no cross-model fallback.
 Each provider has its own retries and circuit breaker.

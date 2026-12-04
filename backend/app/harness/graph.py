@@ -5,9 +5,13 @@
                                    v
                                 finalize -> END
 
+Input: one :class:`~app.harness.contract.AgentInput` (question, conversation ID, model, customer,
+history) built by the API layer. Harness additions (docs/AGENT_HARNESS_PLAN.md):
+
 * guard     deterministic input guardrails; persists the *sanitized* user message.
-* prepare   heuristic intent label (analytics only) + the run's canonical message list.
-* agent     REASON: one call to the model the user selected.
+* prepare   heuristic intent label (analytics only), the chat-history plan (verbatim, or summary +
+            last K turns: compress trigger 1) and the run's canonical message list.
+* agent     compress trigger 2 (tool results over budget), then REASON: one call to the selected model.
 * tools     ACT + OBSERVE: run every tool call of the turn concurrently, append all results.
 * finalize  enforce mandatory escalations, compose stop messages, scrub the reply.
 
@@ -21,7 +25,8 @@ One iteration = one model call plus the tools it requests. Exit criteria:
     timeout            wall clock above AGENT_RUN_TIMEOUT_S (handled by AgentService)
 
 Tool errors are observations, not exits. The compiled graph is stateless; per-run dependencies
-arrive via ``config`` and conversation state lives in our own tables (no checkpointer).
+arrive via ``config`` and conversation state lives in our own tables (no checkpointer). Every
+recorder step is also written to the run's scratchpad, which the decision log renders.
 """
 
 from __future__ import annotations
@@ -35,15 +40,18 @@ from typing import Any, TypedDict
 from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, START, StateGraph
 
-from app.agent import guardrails
-from app.agent.intent import IntentResult, heuristic_intent
-from app.agent.llm import LLMClient, LLMError, ModelSpec
-from app.agent.prompts import LAST_STEP_NOTE, run_context
-from app.agent.recorder import RunRecorder
-from app.agent.tools.executor import ToolExecutor
 from app.core.config import Settings
 from app.core.logging import get_logger
 from app.domain import enums as E
+from app.harness import guardrails
+from app.harness.context.compaction import compact_if_needed
+from app.harness.context.history import HistoryPlan, plan_history
+from app.harness.contract import AgentInput
+from app.harness.gateway import LLMClient, LLMError, ModelSpec
+from app.harness.intent import IntentResult, heuristic_intent
+from app.harness.prompts import LAST_STEP_NOTE, run_context
+from app.harness.recorder import RunRecorder
+from app.harness.tools.executor import ToolExecutor
 
 log = get_logger(__name__)
 
@@ -58,9 +66,9 @@ class StopReason:
 
 
 class AgentState(TypedDict, total=False):
-    user_message: str
+    input: AgentInput
     sanitized_message: str
-    history: list[dict[str, str]]
+    history_plan: HistoryPlan
     check: guardrails.InputCheck
     intent: IntentResult
     messages: list[dict[str, Any]]
@@ -121,7 +129,7 @@ def model_unavailable_message(settings: Settings, model: ModelSpec) -> str:
 async def guard_node(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
     d = _deps(config)
     start = time.perf_counter()
-    check = guardrails.check_input(state["user_message"], prior_flags=d.prior_flags)
+    check = guardrails.check_input(state["input"].message, prior_flags=d.prior_flags)
     await d.persist_user_message(check.sanitized, {"flags": check.flags})
     status = E.StepStatus.BLOCKED if "prompt_injection" in check.flags else E.StepStatus.SUCCESS
     await d.recorder.step(
@@ -134,17 +142,29 @@ async def guard_node(state: AgentState, config: RunnableConfig) -> dict[str, Any
 
 async def prepare_node(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
     d = _deps(config)
+    s = d.settings
+    pad = d.recorder.scratchpad
     intent = heuristic_intent(state["sanitized_message"])
+    pad.request_name = intent.intent.value
+    pad.see_orders(*intent.order_numbers)
     await d.recorder.step(E.StepType.INTENT, "label_intent", summary=f"{intent.intent.value} (heuristic)",
                           data=intent.as_dict())
+    plan = plan_history(state["input"].history, limit=s.agent_history_turn_limit, keep=s.agent_history_verbatim_turns)
+    await d.recorder.step(E.StepType.DECISION, "history_context",
+                          E.StepStatus.SUCCESS if plan.mode != "truncated" else E.StepStatus.SKIPPED,
+                          summary=plan.describe(),
+                          data={"mode": plan.mode, "prior_turns": plan.total_prior_turns,
+                                "verbatim_turns": plan.verbatim_turns, "dropped_turns": plan.dropped_turns,
+                                "summary_included": plan.summary is not None and plan.mode != "verbatim"})
     check = state["check"]
     context = run_context(
         customer_ref=d.customer_ref, today=d.today, order_numbers=intent.order_numbers, flags=check.flags,
         notes=check.notes, escalation_reason=check.escalation.reason if check.escalation else None,
-        pending_action=d.pending_summary)
-    messages: list[dict[str, Any]] = [*state["history"], {"role": "user", "content": state["sanitized_message"]},
+        pending_action=d.pending_summary,
+        conversation_summary=plan.summary if plan.mode != "verbatim" else None)
+    messages: list[dict[str, Any]] = [*plan.messages, {"role": "user", "content": state["sanitized_message"]},
                                       {"role": "context", "content": context}]
-    return {"intent": intent, "messages": messages, "iterations": 0, "tool_uses": []}
+    return {"intent": intent, "history_plan": plan, "messages": messages, "iterations": 0, "tool_uses": []}
 
 
 async def agent_node(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
@@ -153,19 +173,20 @@ async def agent_node(state: AgentState, config: RunnableConfig) -> dict[str, Any
     s = d.settings
     limit = s.agent_max_iterations
     iteration = state["iterations"] + 1
-    messages = state["messages"]
+    messages = await _compact_tool_results(d, state["messages"], iteration)
+    call_messages = messages
     if iteration == limit:  # tell the model this is its last step, so it answers with what it has
-        messages = [*messages, {"role": "context", "content": LAST_STEP_NOTE}]
+        call_messages = [*messages, {"role": "context", "content": LAST_STEP_NOTE}]
     start = time.perf_counter()
     try:
-        resp = await d.llm.complete(model=d.model, purpose="agent", system=d.system_prompt, messages=messages,
+        resp = await d.llm.complete(model=d.model, purpose="agent", system=d.system_prompt, messages=call_messages,
                                     tools=d.tools_schema, max_tokens=s.llm_max_tokens, effort=s.llm_effort)
     except LLMError as exc:
         await d.recorder.step(E.StepType.ERROR, "llm_unavailable", E.StepStatus.ERROR, summary=exc.code,
                               data={"model": d.model.id, "iteration": iteration},
                               duration_ms=int((time.perf_counter() - start) * 1000))
-        return {"final_text": None, "error_code": exc.code, "tool_uses": [], "iterations": iteration,
-                "stop_reason": StopReason.MODEL_UNAVAILABLE}
+        return {"messages": messages, "final_text": None, "error_code": exc.code, "tool_uses": [],
+                "iterations": iteration, "stop_reason": StopReason.MODEL_UNAVAILABLE}
 
     d.iterations = iteration
     d.recorder.usage.add(resp.usage)
@@ -202,10 +223,40 @@ async def agent_node(state: AgentState, config: RunnableConfig) -> dict[str, Any
     return {**base, "tool_uses": [], "final_text": resp.text.strip(), "stop_reason": StopReason.COMPLETED}
 
 
+async def _compact_tool_results(d: RunDeps, messages: list[dict[str, Any]], iteration: int) -> list[dict[str, Any]]:
+    """Compress trigger 2: keep tool definitions + results under their share of the working budget."""
+    s = d.settings
+    start = time.perf_counter()
+    compacted, event = await compact_if_needed(
+        messages, tools_schema=d.tools_schema, llm=d.llm, model=d.model, context_budget=s.agent_context_budget_tokens,
+        share=s.agent_tool_budget_share, max_tokens=s.agent_summary_max_tokens)
+    if event is None:
+        return messages
+    if event.usage is not None:
+        d.recorder.usage.add(event.usage)
+        d.recorder.llm_calls += 1  # a real model call (cost), but not a ReAct iteration
+    data = {**event.__dict__, "usage": event.usage.__dict__ if event.usage else None, "iteration": iteration}
+    d.recorder.scratchpad.compression_events.append({"trigger": "tool_results", **data})
+    if event.results_compacted == 0:
+        await d.recorder.step(E.StepType.DECISION, "tool_budget_exceeded", E.StepStatus.SKIPPED,
+                              summary=f"tool context {event.before_tokens} > budget {event.budget} tokens, but only "
+                                      "the latest results remain (never compacted)", data=data)
+    else:
+        await d.recorder.step(
+            E.StepType.DECISION, "tool_results_compacted", E.StepStatus.SUCCESS,
+            summary=f"tool context {event.before_tokens} > budget {event.budget} tokens: compacted "
+                    f"{event.results_compacted} older result(s) -> {event.after_tokens} tokens; digest by "
+                    f"{event.digest_source}" + (f" ({event.error})" if event.error else ""),
+            data=data, duration_ms=int((time.perf_counter() - start) * 1000))
+    return compacted
+
+
 async def tools_node(state: AgentState, config: RunnableConfig) -> dict[str, Any]:
     """ACT + OBSERVE: run the turn's tool calls concurrently; all results go back in one message."""
     d = _deps(config)
     results = await asyncio.gather(*(d.executor.run(tu) for tu in state["tool_uses"]))
+    for tu, result in zip(state["tool_uses"], results, strict=True):
+        d.recorder.scratchpad.observe_tool(tu, result)
     return {"messages": [*state["messages"], {"role": "tool", "results": list(results)}], "tool_uses": []}
 
 
@@ -265,6 +316,7 @@ async def finalize(d: RunDeps, *, sanitized_message: str, check: guardrails.Inpu
         status = E.RunStatus.FAILED
     else:
         status = E.RunStatus.COMPLETED
+    d.recorder.scratchpad.exit = {"stop_reason": stop_reason, "iterations": d.iterations, "status": status.value}
     await d.recorder.step(E.StepType.RESPONSE, "final_response", summary=reply[:300],
                           data={"status": status.value, "stop_reason": stop_reason, "iterations": d.iterations,
                                 "length": len(reply), "policy_ids": d.recorder.policy_ids, "scrubbed": reply != text})

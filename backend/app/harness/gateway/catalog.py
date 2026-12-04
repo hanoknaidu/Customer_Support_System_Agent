@@ -10,7 +10,7 @@ before changing the default.
 
 from __future__ import annotations
 
-from app.agent.llm.base import ModelSpec
+from app.harness.gateway.base import ModelSpec
 
 MIN_CONTEXT_WINDOW = 256_000
 

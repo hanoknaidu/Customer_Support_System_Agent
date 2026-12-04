@@ -16,9 +16,9 @@ import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from app.core.config import get_settings
-from app.kb.embeddings import build_embedder
-from app.kb.ingest import ingest
-from app.kb.knowledge_base import KnowledgeBase
+from app.harness.rag.embeddings import build_embedder
+from app.harness.rag.ingest import ingest
+from app.harness.rag.knowledge_base import KnowledgeBase
 from app.main import _placeholders
 from app.models.kb import KbChunk
 

@@ -14,7 +14,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import Base, created_at
 
-EMBEDDING_DIM = 384  # BAAI/bge-small-en-v1.5; a model with another size needs a migration
+EMBEDDING_DIM = 768  # nomic-embed-text via Ollama; a model with another size needs a migration
 
 
 class KbChunk(Base):

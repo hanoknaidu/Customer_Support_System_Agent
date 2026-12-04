@@ -1,12 +1,12 @@
 """Provider-neutral types shared by the gateway and every provider adapter.
 
-Canonical conversation format (what the harness builds; adapters translate it per provider):
+Canonical conversation format (what the harness builds; the adapter translates it per provider):
 
 * ``{"role": "user", "content": str}``
 * ``{"role": "assistant", "content": str}`` - a plain text turn (history replayed across runs)
 * ``{"role": "assistant", "content": str, "tool_calls": [{"id", "name", "input"}], "provider": str,
-  "raw": Any}`` - a model turn inside the current run. ``raw`` is the provider's own output
-  (Claude thinking blocks, OpenAI reasoning items) and is sent back unchanged to that provider.
+  "raw": Any}`` - a model turn inside the current run. ``raw`` is the model's own LangChain
+  ``AIMessage`` (Claude thinking blocks, OpenAI reasoning items) and is sent back unchanged to that provider.
 * ``{"role": "tool", "results": [{"tool_call_id", "name", "content": str, "is_error": bool}]}``
 * ``{"role": "context", "content": str}`` - platform context for this run (authoritative, not from
   the customer). Anthropic: a mid-conversation system message. OpenAI: a developer message.
