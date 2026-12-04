@@ -176,12 +176,14 @@ async def get_run_trace(run_id: uuid.UUID, principal: Reader, session: SessionDe
 
 @router.get("/models", response_model=list[ModelOut], summary="Models the user can choose")
 async def list_models(_: Reader, container: ContainerDep) -> list[ModelOut]:
-    """Catalog models that are enabled (LLM_MODELS) and whose provider has an API key. Feeds the
-    frontend's model picker; send the chosen ``id`` as ``model`` on POST /agent/chat."""
+    """Catalog models enabled in LLM_MODELS. ``available`` is false when the provider has no API key:
+    the frontend's model picker shows those disabled. Send an available ``id`` as ``model`` on
+    POST /agent/chat; an unavailable one is rejected with 422 MODEL_NOT_AVAILABLE."""
     llm = container.llm
     default = llm.default_model()
     return [ModelOut(id=m.id, label=m.label, provider=m.provider, context_window=m.context_window,
-                     default=default is not None and m.id == default.id) for m in llm.models()]
+                     available=ok, default=default is not None and m.id == default.id)
+            for m, ok in llm.model_options()]
 
 
 @router.get("/tools", response_model=list[ToolCatalogEntry], summary="Tool catalog available to the agent")

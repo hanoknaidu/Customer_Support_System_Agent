@@ -91,10 +91,17 @@ src/
 | Error and retry | include `#fail` in a message |
 | Stop | press the stop button while a reply is pending |
 
+## Model picker
+
+The chip beside Send lists `GET /agent/models` grouped by provider; the choice is saved in
+localStorage and sent as `model` from the next message on. Models whose provider has no API key on
+the server are shown disabled ("needs API key"). A saved choice the server no longer offers falls
+back to the server's default, and if the list fails to load the picker hides and the server default
+is used.
+
 ## Not wired yet
 
 - Confirm/decline buttons for actions the agent proposes (refunds, returns, cancellations). Replying
   "yes" or "no" confirms or declines by text today.
-- A model picker (`GET /agent/models`); the backend's default model is used.
 - Token-by-token streaming. The stream already ignores unknown events, so `delta` events can be added
   in the agent phase without breaking this client.

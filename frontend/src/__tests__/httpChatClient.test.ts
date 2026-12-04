@@ -50,6 +50,13 @@ describe("HttpChatClient.sendMessage", () => {
     expect(JSON.parse(init.body as string)).toEqual({ customer_id: "me", session_id: "conv-1", message: "Where is my order?" });
   });
 
+  it("sends the chosen model when one is set", async () => {
+    const fetch = mockFetch(sse(["accepted", {}], ["message", message], ["done", {}]));
+    await new HttpChatClient("tok").sendMessage({ ...req(), model: "claude-haiku-5-5" });
+    const [, init] = fetch.mock.calls[0] as unknown as [string, RequestInit];
+    expect(JSON.parse(init.body as string)).toMatchObject({ model: "claude-haiku-5-5" });
+  });
+
   it("turns an error event into an ApiError with the server's code", async () => {
     mockFetch(sse(["accepted", {}], ["error", { status: 503, code: "AGENT_TIMEOUT", message: "Too slow." }]));
     await expect(new HttpChatClient("tok").sendMessage(req())).rejects.toMatchObject({ code: "AGENT_TIMEOUT", status: 503 });
@@ -127,5 +134,21 @@ describe("HttpChatClient conversations", () => {
     const err = await new HttpChatClient("tok").listConversations().catch((e) => e);
     expect(err).toBeInstanceOf(ApiError);
     expect(err).toMatchObject({ code: "RATE_LIMITED", retryAfterS: 7 });
+  });
+});
+
+describe("HttpChatClient.listModels", () => {
+  it("maps the picker options, keeping keyless models as unavailable", async () => {
+    const fetch = mockFetch(
+      json(200, [
+        { id: "claude-sonnet-5-5", label: "Claude Sonnet 5.5", provider: "anthropic", context_window: 1, available: true, default: true },
+        { id: "gpt-6-luna", label: "GPT-6 Luna", provider: "openai", context_window: 1, available: false, default: false },
+      ]),
+    );
+    expect(await new HttpChatClient("tok").listModels()).toEqual([
+      { id: "claude-sonnet-5-5", label: "Claude Sonnet 5.5", provider: "anthropic", available: true, isDefault: true },
+      { id: "gpt-6-luna", label: "GPT-6 Luna", provider: "openai", available: false, isDefault: false },
+    ]);
+    expect((fetch.mock.calls[0] as unknown as [string])[0]).toBe("/api/v1/agent/models");
   });
 });

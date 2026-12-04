@@ -183,6 +183,7 @@ async def test_models_endpoint_lists_the_picker_options(client, auth):
     assert [m["id"] for m in models] == ["claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5", "gpt-6.2-sol",
                                          "gpt-6-luna"]
     assert [m["id"] for m in models if m["default"]] == ["claude-sonnet-5-5"]
+    assert all(m["available"] for m in models)  # the test gateway configures every provider
 
 
 # ------------------------------------------------------------------------------ loop exits --

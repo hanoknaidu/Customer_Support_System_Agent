@@ -244,6 +244,7 @@ class ModelOut(ApiModel):
     label: str
     provider: str
     context_window: int
+    available: bool = Field(description="False when the provider has no API key configured; not selectable")
     default: bool
 
 

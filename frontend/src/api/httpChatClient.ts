@@ -4,6 +4,7 @@ import {
   RequestAbortedError,
   type ChatClient,
   type ConversationSummary,
+  type ModelOption,
   type SendMessageRequest,
   type SendMessageResponse,
 } from "./chatClient";
@@ -23,6 +24,15 @@ interface ConversationOut {
   title: string;
   created_at: string;
   last_activity_at: string;
+}
+
+interface ModelOut {
+  id: string;
+  label: string;
+  provider: string;
+  context_window: number;
+  available: boolean;
+  default: boolean;
 }
 
 interface StreamMessage {
@@ -121,6 +131,19 @@ export class HttpChatClient implements ChatClient {
     });
   }
 
+  listModels(): Promise<ModelOption[]> {
+    return this.guard(async () => {
+      const models = await requestJson<ModelOut[]>("/agent/models", { token: this.token });
+      return models.map((m) => ({
+        id: m.id,
+        label: m.label,
+        provider: m.provider,
+        available: m.available,
+        isDefault: m.default,
+      }));
+    });
+  }
+
   sendMessage(req: SendMessageRequest): Promise<SendMessageResponse> {
     return this.guard(async () => {
       for (let attempt = 0; ; attempt++) {
@@ -135,13 +158,13 @@ export class HttpChatClient implements ChatClient {
     });
   }
 
-  private async streamTurn({ conversationId, message, signal }: SendMessageRequest): Promise<SendMessageResponse> {
+  private async streamTurn({ conversationId, message, model, signal }: SendMessageRequest): Promise<SendMessageResponse> {
     try {
       const res = await request("/agent/chat/stream", {
         method: "POST",
         token: this.token,
         accept: "text/event-stream",
-        body: { customer_id: "me", session_id: conversationId, message },
+        body: { customer_id: "me", session_id: conversationId, message, ...(model ? { model } : {}) },
         signal,
       });
       if (!res.body) throw new Error("The reply could not be read.");

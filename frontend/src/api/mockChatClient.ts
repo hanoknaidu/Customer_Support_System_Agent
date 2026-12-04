@@ -3,6 +3,7 @@ import {
   RequestAbortedError,
   type ChatClient,
   type ConversationSummary,
+  type ModelOption,
   type SendMessageRequest,
   type SendMessageResponse,
 } from "./chatClient";
@@ -16,6 +17,15 @@ export interface MockChatClientOptions {
   /** Starting conversations; defaults to the seeded demo history. */
   conversations?: Conversation[];
 }
+
+/** Mirrors a backend with only an Anthropic key: the OpenAI models are listed but not selectable. */
+export const MOCK_MODELS: ModelOption[] = [
+  { id: "claude-sonnet-5-5", label: "Claude Sonnet 5.5", provider: "anthropic", available: true, isDefault: true },
+  { id: "claude-opus-5-5", label: "Claude Opus 5.5", provider: "anthropic", available: true, isDefault: false },
+  { id: "claude-haiku-5-5", label: "Claude Haiku 5.5", provider: "anthropic", available: true, isDefault: false },
+  { id: "gpt-6.2-sol", label: "GPT-6.2 Sol", provider: "openai", available: false, isDefault: false },
+  { id: "gpt-6-luna", label: "GPT-6 Luna", provider: "openai", available: false, isDefault: false },
+];
 
 /** Type this phrase into a message to exercise the error-and-retry path. */
 export const SIMULATE_ERROR_PHRASE = "#fail";
@@ -57,6 +67,10 @@ export class MockChatClient implements ChatClient {
 
   async deleteConversation(conversationId: ConversationId): Promise<void> {
     this.store.delete(conversationId);
+  }
+
+  async listModels(): Promise<ModelOption[]> {
+    return MOCK_MODELS;
   }
 
   sendMessage(request: SendMessageRequest): Promise<SendMessageResponse> {

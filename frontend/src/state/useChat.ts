@@ -15,8 +15,12 @@ const now = () => new Date().toISOString();
  * The backend is the source of truth: the conversation list loads on mount, a conversation's turns
  * load the first time it is opened, and every send, stop and delete goes through the client.
  */
-export function useChat(client: ChatClient, customer: Customer) {
+export function useChat(client: ChatClient, customer: Customer, model?: string) {
   const [state, dispatch] = useReducer(chatReducer, emptyState);
+
+  /** The picker's current model. Read at send time, so a retry uses the current choice too. */
+  const modelRef = useRef(model);
+  modelRef.current = model;
 
   // Latest state for async callbacks, without re-creating them on every change.
   const stateRef = useRef(state);
@@ -83,6 +87,7 @@ export function useChat(client: ChatClient, customer: Customer) {
           humanMessageId: turn.human.messageId,
           message: turn.human.content,
           context: buildAgentContext(conversation, { beforeTurnId: turn.turnId }),
+          model: modelRef.current,
           signal: controller.signal,
         });
         dispatch({
