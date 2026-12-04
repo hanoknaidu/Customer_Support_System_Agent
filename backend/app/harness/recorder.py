@@ -12,11 +12,12 @@ from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.agent.llm import Usage
 from app.core.logging import get_logger
 from app.core.metrics import TOOL_CALLS
 from app.core.redaction import redact
 from app.domain import enums as E
+from app.harness.gateway import Usage
+from app.harness.scratchpad import Scratchpad
 from app.models import AgentRunStep, AgentToolInvocation
 from app.repositories.agent import AgentRepository
 
@@ -41,6 +42,8 @@ class RunRecorder:
     policy_ids: list[str] = field(default_factory=list)
     kb_titles: dict[str, str] = field(default_factory=dict)
     model: str | None = None
+    # Second sink: every step is also a scratchpad decision, which the decision log renders.
+    scratchpad: Scratchpad = field(default_factory=Scratchpad)
 
     def cite(self, *policy_ids: str) -> None:
         for pid in policy_ids:
@@ -52,6 +55,7 @@ class RunRecorder:
                    duration_ms: int | None = None) -> uuid.UUID:
         self.seq += 1
         step_id = uuid.uuid4()
+        self.scratchpad.decide(step_type.value, name, status.value, summary or "")
         try:
             async with self.session_factory() as s, s.begin():
                 AgentRepository(s).add_step(AgentRunStep(

@@ -29,9 +29,13 @@ Customer-Support-System/
     │   ├── repositories/  all SQL (SQLAlchemy 2 async)
     │   ├── models/        ORM: 34 commerce tables + agent + platform tables
     │   ├── schemas/       Pydantic v2 request/response models
-    │   ├── kb/            KB loader + BM25 retriever
-    │   ├── agent/         LangGraph graph, LLM adapter, tools registry/client/executor,
-    │   │                  guardrails, intent, actions (confirmation gate), recorder, service
+    │   ├── harness/       the agent harness (docs/AGENT_HARNESS_PLAN.md): LangGraph graph, service,
+    │   │   │              prompts, guardrails, intent, actions (confirmation gate), recorder,
+    │   │   │              scratchpad, decision log
+    │   │   ├── gateway/   model gateway: catalog, router, LangChain chat models (init_chat_model)
+    │   │   ├── tools/     tool registry, HTTP client, executor
+    │   │   ├── context/   compression: chat history + tool results
+    │   │   └── rag/       KB loader, ingestion, hybrid retriever (pgvector + BM25), local embeddings
     │   └── core/          config, logging, errors, security, middleware, rate limit, resilience, redaction
     ├── alembic/           migrations
     ├── scripts/           load_data, verify_policy_parity, issue_token, chat
@@ -54,7 +58,11 @@ Replies need an LLM key in `backend/.env`; without one the chat says the assista
 
 ## Quick start (Docker)
 
+Prerequisite: [Ollama](https://ollama.com) running on the host with the embedding model pulled. The
+`migrate` job embeds the knowledge base with it on a fresh database, and the API waits for that job.
+
 ```bash
+ollama pull nomic-embed-text              # local RAG embeddings (768 dimensions)
 cp backend/.env.example backend/.env      # set ANTHROPIC_API_KEY (and a real JWT_SECRET)
 docker compose up --build                 # db + redis + migrate/seed + api on http://localhost:8100
 ```
@@ -84,7 +92,7 @@ uv sync                                        # creates .venv with runtime + de
 cp .env.example .env                           # edit ANTHROPIC_API_KEY, JWT_SECRET
 uv run alembic upgrade head
 uv run python -m scripts.load_data             # full dataset; --minimal = 11 eval orders only
-uv run python -m scripts.ingest_kb             # vector index for RAG (downloads the 67 MB embedding model once)
+uv run python -m scripts.ingest_kb             # vector index for RAG (needs Ollama: ollama pull nomic-embed-text)
 uv run uvicorn app.main:app --reload --port 8010
 ```
 
@@ -115,7 +123,8 @@ All settings are environment variables (see `backend/.env.example` and `app/core
 | `TOOL_API_BASE_URL` | unset | Unset = in-process transport; set to split agent and tool tiers |
 | `AGENT_MAX_ITERATIONS` / `AGENT_MAX_TOOL_CALLS` | 10 / 20 | ReAct loop: model calls and tool calls per message |
 | `AGENT_RUN_TIMEOUT_S` / `AGENT_RUN_STALE_AFTER_S` | 180 / 240 | Wall-clock limit per message; the stale value must be higher |
-| `KB_EMBEDDING_PROVIDER` / `KB_EMBEDDING_MODEL` | `fastembed` / `BAAI/bge-small-en-v1.5` | Local embeddings for hybrid retrieval; `none` = BM25 only |
+| `KB_EMBEDDING_PROVIDER` / `KB_EMBEDDING_MODEL` | `ollama` / `nomic-embed-text` | Local embeddings for hybrid retrieval, from a local Ollama via LangChain (`ollama pull nomic-embed-text`); `fastembed` = in-process ONNX; `none` = BM25 only |
+| `OLLAMA_BASE_URL` | `http://localhost:11434` | docker-compose sets `http://host.docker.internal:11434` |
 | `FREE_SHIPPING_THRESHOLD` | "the amount shown at checkout" | Fills `{{FREE_SHIPPING_THRESHOLD}}` in SHIP-001; set the real amount |
 | `AGENT_CONFIRMATION_TTL_S` | 900 | Pending-action expiry |
 | `REFUND_WINDOW_DAYS` / `AGENT_APPROVAL_LIMIT_CENTS` | 30 / 10000 | Tests assert parity with `_KB` front matter |
@@ -129,16 +138,16 @@ All settings are environment variables (see `backend/.env.example` and `app/core
 ```bash
 docker compose up -d db          # integration tests use the support_test database (created by initdb)
 cd backend
-uv run pytest                    # 187 tests: unit + integration
+uv run pytest                    # 230 tests: unit + integration
 uv run pytest tests/unit         # no external dependencies
 uv run ruff check app tests scripts
 ```
 
 * **Unit** (no external dependencies): the policy engine against the KB's worked examples,
   guardrails, redaction, tokens and scopes, circuit breaker, rate limiter, KB retrieval quality, KB
-  front-matter ↔ config parity, strict-schema and route contract for every tool, and the real
-  Anthropic adapter run offline through a mock HTTP transport (request shape, caching, fallback
-  beta, error mapping, circuit breaker).
+  front-matter ↔ config parity, strict-schema and route contract for every tool, and the LangChain
+  gateway adapter run offline for Claude and OpenAI through a mock HTTP transport under the real SDKs
+  (request shape, caching, reasoning-state replay, fallback beta, error mapping, circuit breaker).
 * **Integration** (PostgreSQL, the 11 `_DB` eval orders reloaded per test): every Tool API,
   ownership and scope boundaries, idempotent replay and key reuse, a concurrent double-refund race,
   the return → receive → refund lifecycle, >$100 approval → staff decision, and the full agent

@@ -7,12 +7,12 @@ import time
 import jwt
 import pytest
 
-from app.agent import guardrails as G
 from app.core.errors import AuthenticationError, ForbiddenError
 from app.core.rate_limit import InMemoryRateLimiter
 from app.core.redaction import contains_card_number, redact, scrub_text
 from app.core.resilience import CircuitBreaker, CircuitOpenError, CircuitState, backoff_delay
 from app.core.security import AGENT_READ_SCOPES, Role, Scope, TokenService
+from app.harness import guardrails as G
 from tests.conftest import make_settings
 
 # ------------------------------------------------------------------------------ redaction --

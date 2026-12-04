@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from app.agent.llm import CATALOG, MIN_CONTEXT_WINDOW
-from app.agent.prompts import build_system_prompt
-from app.agent.tools.registry import TOOLS_BY_NAME
+from app.harness.gateway import CATALOG, MIN_CONTEXT_WINDOW
+from app.harness.prompts import build_system_prompt
+from app.harness.tools.registry import TOOLS_BY_NAME
 from tests.conftest import make_settings
 
 # Offline token estimate: 3,133 chars measured 696 tokens with OpenAI's o200k tokenizer (~4.5 chars/token).

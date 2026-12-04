@@ -17,12 +17,12 @@ from typing import Any
 
 from pydantic import ValidationError
 
-from app.agent.actions import ActionManager
-from app.agent.recorder import RunRecorder, ToolUseRecord, summarize_response
-from app.agent.tools.client import ToolApiClient, ToolHttpResult
-from app.agent.tools.registry import TOOLS_BY_NAME, HttpCall, ToolSpec
 from app.core.config import Settings
 from app.domain import enums as E
+from app.harness.actions import ActionManager
+from app.harness.recorder import RunRecorder, ToolUseRecord, summarize_response
+from app.harness.tools.client import ToolApiClient, ToolHttpResult
+from app.harness.tools.registry import TOOLS_BY_NAME, HttpCall, ToolSpec
 
 MAX_RESULT_CHARS = 14_000
 _INFRA = (E.ToolOutcome.SERVER_ERROR, E.ToolOutcome.TIMEOUT, E.ToolOutcome.CIRCUIT_OPEN)

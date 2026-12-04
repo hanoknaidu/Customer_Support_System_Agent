@@ -13,17 +13,17 @@ from fastapi import Depends, Header, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
-from app.agent.llm import LLMClient
-from app.agent.service import AgentService
-from app.agent.tools.client import ToolApiClient
 from app.core.config import Settings
 from app.core.errors import AuthenticationError, RateLimitedError
 from app.core.rate_limit import RateLimiter
 from app.core.security import Principal, TokenService
 from app.db.session import session_scope
-from app.kb.embeddings import Embedder
-from app.kb.knowledge_base import KnowledgeBase
-from app.kb.retriever import HybridRetriever
+from app.harness.gateway import LLMClient
+from app.harness.rag.embeddings import Embedder
+from app.harness.rag.knowledge_base import KnowledgeBase
+from app.harness.rag.retriever import HybridRetriever
+from app.harness.service import AgentService
+from app.harness.tools.client import ToolApiClient
 from app.services.platform import ServiceContext, utcnow
 
 _bearer = HTTPBearer(auto_error=False, description="JWT issued by POST /api/v1/auth/token")

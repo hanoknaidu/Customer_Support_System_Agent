@@ -25,10 +25,10 @@ import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 import app.models  # noqa: F401
-from app.agent.llm import LLMError, LLMResponse, ModelRouter, ModelSpec, Usage
 from app.core.config import Settings
 from app.core.security import TokenService
 from app.db.base import Base
+from app.harness.gateway import LLMError, LLMResponse, ModelRouter, ModelSpec, Usage
 from app.main import create_app
 from scripts.load_data import build_minimal_sqlite, load
 
@@ -76,17 +76,30 @@ def last_tool_result(messages: list[dict[str, Any]], index: int = 0) -> Any:
     return json.loads(tool_msg["results"][index]["content"])
 
 
+SUMMARY_PURPOSES = ("summarize_history", "compact_tools")
+
+
 class ScriptedLLM(ModelRouter):
-    """Gateway double: real catalog resolution, scripted model turns."""
+    """Gateway double: real catalog resolution, scripted model turns.
+
+    Summarizer calls (compress framework) never consume the script: they are recorded in
+    ``summary_calls`` and answered with ``SUMMARY <n>``, or raise when ``summary_error`` is set.
+    """
 
     def __init__(self, settings: Settings) -> None:
         super().__init__(settings, {"anthropic": True, "openai": True})
         self.script: list[Step] = []
         self.calls: list[dict[str, Any]] = []
+        self.summary_calls: list[dict[str, Any]] = []
+        self.summary_error: Exception | None = None
+        self.summary_stop_reason = "end_turn"
 
     def reset(self, *steps: Step) -> None:
         self.script = list(steps)
         self.calls = []
+        self.summary_calls = []
+        self.summary_error = None
+        self.summary_stop_reason = "end_turn"
 
     def provider_status(self) -> dict[str, dict[str, Any]]:
         return {p: {"configured": True, "circuit": "closed", "models": [m.id for m in self.models() if m.provider == p]}
@@ -95,6 +108,14 @@ class ScriptedLLM(ModelRouter):
     async def complete(self, *, model: ModelSpec, purpose: str, system: str, messages: list[dict[str, Any]],
                        tools: list[dict[str, Any]] | None, max_tokens: int, effort: str,
                        tool_choice_none: bool = False) -> LLMResponse:
+        if purpose in SUMMARY_PURPOSES:
+            self.summary_calls.append({"purpose": purpose, "model": model.id, "system": system, "tools": tools,
+                                       "content": messages[0]["content"]})
+            if self.summary_error is not None:
+                raise self.summary_error
+            return LLMResponse(text=f"SUMMARY {len(self.summary_calls)} ({purpose})", tool_uses=[],
+                               stop_reason=self.summary_stop_reason, usage=Usage(input_tokens=50, output_tokens=30),
+                               model="scripted", provider="scripted")
         self.calls.append({"purpose": purpose, "model": model.id, "system": system, "n_tools": len(tools or []),
                            "messages": json.loads(json.dumps(messages, default=str))})
         if not self.script:

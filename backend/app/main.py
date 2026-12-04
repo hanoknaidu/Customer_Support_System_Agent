@@ -11,10 +11,6 @@ from fastapi.responses import JSONResponse, Response
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 
 from app import __version__
-from app.agent.graph import build_graph
-from app.agent.llm import LLMClient, build_llm
-from app.agent.service import AgentService
-from app.agent.tools.client import ToolApiClient, build_tool_http_client
 from app.api.deps import Container
 from app.api.v1 import agent as agent_api
 from app.api.v1 import auth as auth_api
@@ -26,9 +22,13 @@ from app.core.middleware import RequestContextMiddleware
 from app.core.rate_limit import build_rate_limiter
 from app.core.security import TokenService
 from app.db.session import build_engine, build_session_factory
-from app.kb.embeddings import Embedder, build_embedder
-from app.kb.knowledge_base import KnowledgeBase
-from app.kb.retriever import HybridRetriever
+from app.harness.gateway import LLMClient, build_llm
+from app.harness.graph import build_graph
+from app.harness.rag.embeddings import Embedder, build_embedder
+from app.harness.rag.knowledge_base import KnowledgeBase
+from app.harness.rag.retriever import HybridRetriever
+from app.harness.service import AgentService
+from app.harness.tools.client import ToolApiClient, build_tool_http_client
 
 log = get_logger(__name__)
 
@@ -80,6 +80,7 @@ def create_app(settings: Settings | None = None, *, llm: LLMClient | None = None
         try:
             yield
         finally:
+            await agent.drain(wait_s=10)  # let in-flight history summaries finish
             await tool_client.aclose()
             await limiter.close()
             await engine.dispose()

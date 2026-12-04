@@ -4,6 +4,9 @@
 > 2026-11-26** with the recommendations in §10. What was built, measured, and is still open: §11. Companion to [API_DESIGN.md](API_DESIGN.md) and
 > [API_PRIORITIZATION.md](API_PRIORITIZATION.md). The exact tool schemas are in
 > [AGENT_TOOL_INVENTORY.json](AGENT_TOOL_INVENTORY.json).
+>
+> **Round 2 (2026-12-03):** chat history input, context compression, scratchpad and decision log are in
+> [AGENT_HARNESS_PLAN.md](AGENT_HARNESS_PLAN.md).
 
 ## 1. Summary
 
@@ -17,7 +20,7 @@
 | Retrieval tool | RAG over the policy KB | **1 tool**: `search_policies`, on pgvector + BM25, with an ingestion job (§7) |
 | Loop | ReAct, stop when done, hard limit of 10 | 10 model calls per message, then a clear stop message (§8) |
 
-The backend already contains a working single-provider agent (`backend/app/agent/`). This design
+The backend already contains a working single-provider agent (`backend/app/harness/`). This design
 **evolves it** and keeps its safety controls.
 
 ### 1.1 What reviewing the current code showed
@@ -142,6 +145,7 @@ the prompt under 0.5% on every model offered.
 | Option | For | Against |
 |---|---|---|
 | **Own adapters (recommended)** | Full control of caching and reasoning state, extends the existing `LLMClient` protocol | One adapter per provider to maintain |
+| LangChain chat models (`init_chat_model`) | **Chosen 2026-12-04** (AGENT_HARNESS_PLAN §13). One adapter for all providers; same request bodies as the own adapters | Caching and reasoning-state handling depend on LangChain's wrappers |
 | LiteLLM | Many providers immediately | Large dependency holding every API key. Its PyPI releases 1.82.7 and 1.82.8 were malicious (March 2026), so pin and hash-check if used |
 | Hosted router (e.g. OpenRouter) | No adapters | Customer and order data passes through another company |
 
@@ -250,6 +254,9 @@ embedding_model, embedding vector(384), ingested_at`.
 | Embedding model | **`bge-small-en-v1.5`** (384 dimensions, local, via `fastembed`) | No key, no data leaves the system, works whichever chat model is chosen. Every chunk fits its 512-token limit |
 | Ranking | **Hybrid**: vector + BM25, merged by reciprocal rank fusion | Best result in the test below. BM25 also matches exact IDs such as `REF-001` |
 
+> **2026-12-04:** embeddings now come from a local Ollama `nomic-embed-text` (768 dimensions) through
+> LangChain. The results are in [AGENT_HARNESS_PLAN.md §12](AGENT_HARNESS_PLAN.md).
+
 **Test, 2026-11-25.** 30 paraphrased customer questions (Appendix B), checking that the expected policy is
 retrieved:
 
@@ -355,7 +362,7 @@ Add, when true:
 | # | Question | Recommendation |
 |---|---|---|
 | 1 | 13 tools, or the 9 in the prioritization doc? | 13 |
-| 2 | Own gateway or LiteLLM? | Own adapters |
+| 2 | Own gateway or LiteLLM? | Own adapters (2026-11-26); LangChain chat models since 2026-12-04 |
 | 3 | Which providers at launch, and which default? | Anthropic + OpenAI, default `claude-sonnet-5-5`. Gemini later |
 | 4 | Local or hosted embeddings? | Local `bge-small-en-v1.5` |
 | 5 | Vector only, or hybrid? | Hybrid |
@@ -463,11 +470,11 @@ pgvector). Lint is clean, and `alembic check` reports no drift.
 | Step | Status | Where |
 |---|---|---|
 | 0. Live call with today's tools | **Open**: no API key in this environment | — |
-| 1. Gateway | Done. Anthropic and OpenAI adapters, catalog, `model` on chat, `GET /agent/models`, per-provider breakers, no fallback | `app/agent/llm/` |
-| 2. System prompt | Done. 696 tokens (o200k); a test enforces the budget offline | `app/agent/prompts.py` |
-| 3. 13 tools | Done. Fan-out plans, partial failure, duplicate-call guard, inventory drift test | `app/agent/tools/`, [AGENT_TOOL_INVENTORY.json](AGENT_TOOL_INVENTORY.json) |
-| 4. Ingestion + `search_policies` | Done. 502 chunks in 26 s, unchanged rerun 0.1 s, pgvector built into the Alpine image | `app/kb/`, `scripts/ingest_kb.py` |
-| 5. Loop | Done. All six exit criteria tested | `app/agent/graph.py` |
+| 1. Gateway | Done. Anthropic and OpenAI adapters, catalog, `model` on chat, `GET /agent/models`, per-provider breakers, no fallback | `app/harness/gateway/` |
+| 2. System prompt | Done. 696 tokens (o200k); a test enforces the budget offline | `app/harness/prompts.py` |
+| 3. 13 tools | Done. Fan-out plans, partial failure, duplicate-call guard, inventory drift test | `app/harness/tools/`, [AGENT_TOOL_INVENTORY.json](AGENT_TOOL_INVENTORY.json) |
+| 4. Ingestion + `search_policies` | Done. 502 chunks in 26 s, unchanged rerun 0.1 s, pgvector built into the Alpine image | `app/harness/rag/`, `scripts/ingest_kb.py` |
+| 5. Loop | Done. All six exit criteria tested | `app/harness/graph.py` |
 | 6. Evaluation on real models | **Open**: needs API keys | — |
 
 **Measured after implementation**

@@ -31,7 +31,7 @@
 | **P2** | Real but lower-volume needs (billing, account/store credit, ticket follow-up, product/warranty questions) | Improves resolution rate. The agent can fall back to a ticket without it |
 | **P3** | Rare, redundant with a P1/P2 API, or a staff/browse convenience | Backlog. Add only if transcripts show demand |
 
-Volume is ranked from the 25 intents in [intent.py](../backend/app/agent/intent.py) and typical
+Volume is ranked from the 25 intents in [intent.py](../backend/app/harness/intent.py) and typical
 e-commerce support mix. WISMO (where is my order) and refunds/returns dominate. **Validate this
 against production `runs.intent` counts once traffic exists** (the data is already recorded per run).
 

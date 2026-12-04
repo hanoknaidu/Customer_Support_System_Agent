@@ -13,19 +13,20 @@ import re
 import pytest
 import sqlalchemy as sa
 
-from app.kb.ingest import build_chunks, ingest
-from app.kb.knowledge_base import KnowledgeBase
-from app.kb.retriever import HybridRetriever, rrf
+from app.harness.rag.ingest import build_chunks, ingest
+from app.harness.rag.knowledge_base import KnowledgeBase
+from app.harness.rag.retriever import HybridRetriever, rrf
 from app.main import _placeholders
+from app.models.kb import EMBEDDING_DIM
 from tests.conftest import ROOT, make_settings
 
 pytestmark = pytest.mark.db
 
 
 class HashEmbedder:
-    """Bag-of-words hashed into 384 buckets, L2-normalized: similar wording -> similar vectors."""
+    """Bag-of-words hashed into EMBEDDING_DIM buckets, L2-normalized: similar wording -> similar vectors."""
 
-    dim = 384
+    dim = EMBEDDING_DIM
 
     def __init__(self, model_name: str = "test/hash-embedder") -> None:
         self.model_name = model_name

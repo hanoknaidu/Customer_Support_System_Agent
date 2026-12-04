@@ -4,3 +4,6 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 .env
+# Agent decision log: redacted customer text, never committed
+var/
+decision_log.md

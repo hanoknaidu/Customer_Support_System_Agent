@@ -7,16 +7,18 @@ Rules (docs/AGENT_DESIGN.md §4):
   provider has no key).
 * Every provider has its own retries and circuit breaker, so one provider's outage never affects
   another's models.
+* Models are LangChain chat models (``init_chat_model``), one adapter per provider
+  (``langchain_adapter.py``).
 """
 
 from __future__ import annotations
 
 from typing import Any, Protocol
 
-from app.agent.llm.base import LLMError, LLMResponse, ModelNotAvailableError, ModelSpec, ProviderAdapter
-from app.agent.llm.catalog import CATALOG, CATALOG_BY_ID
 from app.core.config import Settings
 from app.core.logging import get_logger
+from app.harness.gateway.base import LLMError, LLMResponse, ModelNotAvailableError, ModelSpec, ProviderAdapter
+from app.harness.gateway.catalog import CATALOG, CATALOG_BY_ID
 
 log = get_logger(__name__)
 
@@ -92,10 +94,9 @@ class ModelRouter:
 class LLMGateway(ModelRouter):
     def __init__(self, settings: Settings, adapters: dict[str, ProviderAdapter] | None = None) -> None:
         if adapters is None:
-            from app.agent.llm.anthropic_adapter import AnthropicAdapter
-            from app.agent.llm.openai_adapter import OpenAIAdapter
+            from app.harness.gateway.langchain_adapter import LangChainAdapter
 
-            adapters = {"anthropic": AnthropicAdapter(settings), "openai": OpenAIAdapter(settings)}
+            adapters = {p: LangChainAdapter(p, settings) for p in ("anthropic", "openai")}
         self._adapters = adapters
         super().__init__(settings, {p: a.configured for p, a in adapters.items()})
         if not self.models():
