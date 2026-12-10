@@ -93,6 +93,29 @@ async def test_failed_background_summary_falls_back_to_truncation(app, client, a
     assert await scalar(db, "SELECT history_summary FROM agent_sessions WHERE session_id='SESSION1802'") is None
 
 
+async def test_a_backlog_beyond_the_message_cap_is_summarized_in_order_not_skipped(app, client, auth, llm, db):
+    # Rolls fail after turns 6-14, leaving 14 unsummarized turns (28 messages, above AGENT_HISTORY_MESSAGES = 20).
+    llm.reset()
+    llm.summary_error = LLMError("down", code="LLM_TIMEOUT")
+    await converse(app, client, auth, llm, "SESSION1806", 14)
+    assert await scalar(db, "SELECT history_summary FROM agent_sessions WHERE session_id='SESSION1806'") is None
+    failed_calls = len(llm.summary_calls)
+
+    # The provider recovers: the roll after turn 15 folds turns 1-13 oldest first, in two batches.
+    llm.summary_error = None
+    await converse_one(app, client, auth, llm, "SESSION1806", 15)
+    recovered = llm.summary_calls[failed_calls:]
+    assert len(recovered) == 2
+    assert "Question number 1 about" in recovered[0]["content"]
+    assert "Question number 9 about" in recovered[0]["content"]
+    assert "Question number 10 about" not in recovered[0]["content"]
+    assert "Question number 10 about" in recovered[1]["content"]
+    assert "Question number 13 about" in recovered[1]["content"]
+    assert "Question number 14 about" not in recovered[1]["content"]
+    assert "SUMMARY" in recovered[1]["content"]  # the second batch extends the first summary
+    assert await scalar(db, "SELECT summary_turns FROM agent_sessions WHERE session_id='SESSION1806'") == 13
+
+
 async def test_a_truncated_summary_is_never_stored(app, client, auth, llm, db):
     llm.reset()
     llm.summary_stop_reason = "max_tokens"

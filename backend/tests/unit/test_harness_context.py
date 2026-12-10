@@ -43,7 +43,7 @@ def test_turn_six_is_untouched_and_turn_seven_gets_summary_plus_last_two():
     assert plan_history(ConversationHistory(turns=turns(5)), limit=LIMIT, keep=KEEP).mode == "verbatim"
     # After turn 6 the background roll folds turns 1-4 and keeps 5-6.
     six = ConversationHistory(turns=turns(6))
-    roll = roll_plan(six, limit=LIMIT, keep=KEEP)
+    roll = roll_plan(ConversationHistory(turns=six.turns[:4]), pending_turns=6, limit=LIMIT, keep=KEEP)
     assert roll is not None and len(roll.fold) == 4 and roll.new_turn_count == 4
     assert roll.through_id == six.turns[3].last_message_id
     # Message 7 sees: summary of 1-4 + turns 5-6 verbatim.
@@ -54,15 +54,34 @@ def test_turn_six_is_untouched_and_turn_seven_gets_summary_plus_last_two():
 
 
 def test_no_roll_at_or_below_the_limit():
-    assert roll_plan(ConversationHistory(turns=turns(5)), limit=LIMIT, keep=KEEP) is None
-    assert roll_plan(ConversationHistory(summary="S", summarized_turns=4, turns=turns(2)), limit=LIMIT,
+    assert roll_plan(ConversationHistory(turns=turns(3)), pending_turns=5, limit=LIMIT, keep=KEEP) is None
+    assert roll_plan(ConversationHistory(summary="S", summarized_turns=4, turns=[]), pending_turns=2, limit=LIMIT,
                      keep=KEEP) is None
 
 
 def test_rolling_folds_only_the_new_turn():
-    h = ConversationHistory(summary="S", summarized_turns=4, turns=turns(3, start=5))
-    roll = roll_plan(h, limit=LIMIT, keep=KEEP)
+    h = ConversationHistory(summary="S", summarized_turns=4, turns=turns(1, start=5))
+    roll = roll_plan(h, pending_turns=3, limit=LIMIT, keep=KEEP)
     assert roll is not None and [t.messages[0]["content"] for t in roll.fold] == ["q5"] and roll.new_turn_count == 5
+
+
+def test_a_backlog_is_folded_oldest_first_in_batches():
+    # Rolls failed for 12 turns: 14 unsummarized, the oldest batch read forward from the cursor.
+    batch = ConversationHistory(turns=turns(10))
+    roll = roll_plan(batch, pending_turns=14, limit=LIMIT, keep=KEEP, more=True)
+    # The batch hit its cap, so its last turn may be cut short and waits for the next batch.
+    assert roll is not None and [t.messages[0]["content"] for t in roll.fold] == [f"q{i}" for i in range(1, 10)]
+    assert roll.new_turn_count == 9 and roll.through_id == batch.turns[8].last_message_id
+    # The next batch resumes at turn 10 and, being complete, folds through turn 12 (13-14 stay verbatim).
+    rest = ConversationHistory(summary="S", summarized_turns=9, turns=turns(3, start=10))
+    roll = roll_plan(rest, pending_turns=5, limit=LIMIT, keep=KEEP)
+    assert roll is not None and roll.fold[0].messages[0]["content"] == "q10" and roll.new_turn_count == 12
+
+
+def test_a_full_batch_with_one_turn_still_makes_progress():
+    one = ConversationHistory(turns=turns(1))
+    roll = roll_plan(one, pending_turns=8, limit=LIMIT, keep=KEEP, more=True)
+    assert roll is not None and len(roll.fold) == 1
 
 
 def test_a_lagging_summary_keeps_one_extra_turn_then_truncates():
