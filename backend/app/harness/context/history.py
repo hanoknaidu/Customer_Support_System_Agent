@@ -7,7 +7,8 @@ A *turn* is one customer message plus the replies that follow it. With ``N`` =
 * prior turns >  N  -> the model sees the stored summary of the older turns + the last K turns.
 
 The summary is rolled forward *after* each run (off the reply path) by :func:`roll_plan`: it folds
-every unsummarized turn except the last K into the previous summary. If that background roll is
+every unsummarized turn except the last K into the previous summary, oldest first and in batches, so
+a backlog left by failed rolls is caught up in order rather than skipped. If that background roll is
 behind or failed, :func:`plan_history` still sends the summary plus the last K + 1 turns and drops
 anything older (plain truncation, the pre-compression behaviour), and says so in the decision log.
 """
@@ -98,11 +99,19 @@ class RollPlan:
     new_turn_count: int
 
 
-def roll_plan(h: ConversationHistory, *, limit: int, keep: int) -> RollPlan | None:
-    """After a run: which turns to fold into the summary so the next message needs no inline work."""
-    if h.total_prior_turns <= limit or len(h.turns) <= keep:
+def roll_plan(h: ConversationHistory, *, pending_turns: int, limit: int, keep: int,
+              more: bool = False) -> RollPlan | None:
+    """After a run: which turns to fold into the summary so the next message needs no inline work.
+
+    ``h.turns`` is one batch of the *oldest* unsummarized turns, read forward from the summary cursor
+    and stopping before the last ``keep`` turns (those stay verbatim). ``pending_turns`` counts every
+    unsummarized turn, the verbatim tail included. Reading forward means a backlog left by failed
+    rolls is folded in order and never skipped. ``more`` says the batch hit its size cap, so its last
+    turn may be cut short: it is left for the next batch, unless it is the only one.
+    """
+    if h.summarized_turns + pending_turns <= limit or pending_turns <= keep or not h.turns:
         return None
-    fold = h.turns[:-keep]
+    fold = h.turns[:-1] if more and len(h.turns) > 1 else h.turns
     through = fold[-1].last_message_id
     if through is None:
         return None

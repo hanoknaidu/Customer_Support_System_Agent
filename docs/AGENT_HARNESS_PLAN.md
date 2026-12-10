@@ -328,8 +328,15 @@ now uses the app clock too, and the suite passed 8 full runs in a row.
 
 **Still open**
 1. Live checks on real models (step 7): needs API keys.
-2. `AGENT_HISTORY_MESSAGES = 20` caps the unsummarized tail. If background rolls fail for more than about 9
-   turns in a row, the oldest unsummarized turns are skipped rather than summarized.
+2. ~~`AGENT_HISTORY_MESSAGES = 20` caps the unsummarized tail. If background rolls fail for more than about 9
+   turns in a row, the oldest unsummarized turns are skipped rather than summarized.~~ **Fixed 2026-12-10.**
+   The background roll now reads forward from the summary cursor, in batches of `AGENT_HISTORY_MESSAGES`,
+   and stops before the last K turns. It saves each batch before reading the next, with up to 10 summarizer
+   calls per roll; later rolls finish anything beyond that. A batch that hits the cap leaves its last
+   (possibly partial) turn for the next batch. The reply path is unchanged: while a backlog exists it still
+   truncates, and the backlog is folded in order once summaries succeed again. Tested by
+   `test_a_backlog_beyond_the_message_cap_is_summarized_in_order_not_skipped`: 14 turns fail, then 1-13
+   are folded in two batches.
 3. Frontend model picker (carried over from round 1).
 
 ## 12. Round 3 (2026-12-04): harness folder + local-model RAG

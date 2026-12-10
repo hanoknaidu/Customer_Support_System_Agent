@@ -51,6 +51,9 @@ from app.schemas.common import customer_ref, parse_customer_ref
 
 log = get_logger(__name__)
 
+# Summarizer calls one background roll may make. A backlog larger than this is finished by later rolls.
+_MAX_ROLL_BATCHES = 10
+
 
 @dataclass
 class _Run:
@@ -318,52 +321,75 @@ class AgentService:
         """Compress trigger 1, after the run: fold all but the last K turns into the rolling summary.
 
         Off the reply path (Q7), so it adds no latency and a failure never touches a live answer;
-        the next message then just reads the stored summary.
+        the next message then just reads the stored summary. Turns are read forward from the summary
+        cursor in batches of AGENT_HISTORY_MESSAGES, so a backlog left by earlier failed rolls is
+        folded oldest first instead of being skipped. Each batch is saved before the next is read.
         """
-        s = self.s
         session_id = r.session.session_id
         try:
-            async with self.sf() as db:
-                history, rows = await self._load_history(AgentRepository(db), session_id)
-            plan = roll_plan(history, limit=s.agent_history_turn_limit, keep=s.agent_history_verbatim_turns)
-            if plan is None:
-                return
-            model = model or self._model_from(rows)
-            if model is None:
-                return
-            first, last = history.summarized_turns + 1, plan.new_turn_count
-            span = f"turn {last}" if first == last else f"turns {first}-{last}"
-            label = f"{span} folded into the summary; last {len(history.turns) - len(plan.fold)} kept verbatim"
-            try:
-                res = await summarize(self.llm, model, purpose="summarize_history", system=HISTORY_SYSTEM,
-                                      previous=history.summary, body=transcript(plan.fold),
-                                      max_tokens=s.agent_summary_max_tokens)
-            except SummaryError as exc:
-                await r.recorder.step(E.StepType.DECISION, "history_summary_failed", E.StepStatus.ERROR,
-                                      summary=f"{exc}: summary not updated; the next message falls back to truncation",
-                                      data={"model": model.id})
-                await self.decision_log.write_note(r.run.run_id, r.run.started_at, "history summary failed (post-run)",
-                                                   f"{exc}. The next message keeps the last turns verbatim and "
-                                                   "truncates older ones.")
-                return
-            async with self.sf() as db, db.begin():
-                repo = AgentRepository(db)
-                saved = await repo.save_history_summary(
-                    session_id, expected_through=history.summary_through_id, summary=res.text,
-                    through_id=plan.through_id, turns=plan.new_turn_count)
-                await repo.add_run_usage(r.run.run_id, input_tokens=res.usage.input_tokens + res.usage.cache_read_tokens,
-                                         output_tokens=res.usage.output_tokens, cost_usd=model.cost_usd(res.usage))
-            await r.recorder.step(E.StepType.DECISION, "history_summary_rolled",
-                                  E.StepStatus.SUCCESS if saved else E.StepStatus.SKIPPED,
-                                  summary=label if saved else "another writer updated the summary first; kept theirs",
-                                  data={"model": model.id, "summary_turns": plan.new_turn_count,
-                                        "summary_tokens_est": len(res.text) // 3, "usage": res.usage.__dict__},
-                                  duration_ms=res.duration_ms)
-            if saved:
-                await self.decision_log.write_note(r.run.run_id, r.run.started_at, "history summary rolled (post-run)",
-                                                   f"{label} (model {model.id}, {res.duration_ms} ms).")
+            for _ in range(_MAX_ROLL_BATCHES):
+                model = await self._roll_history_batch(r, model)
+                if model is None:
+                    return
         except Exception:  # noqa: BLE001 - background work must never surface to the customer
             log.exception("history_roll_failed", session_id=session_id)
+
+    async def _roll_history_batch(self, r: _Run, model: ModelSpec | None) -> ModelSpec | None:
+        """Fold one batch. Returns the model to keep going with, or None when caught up or stopped."""
+        s = self.s
+        session_id, keep, batch = r.session.session_id, s.agent_history_verbatim_turns, s.agent_history_messages
+        async with self.sf() as db:
+            repo = AgentRepository(db)
+            fresh = await repo.get_session(session_id)
+            if fresh is None:
+                return None
+            through = fresh.summary_through_message_id
+            pending, tail_start = await repo.unsummarized_turns(session_id, through, keep)
+            if tail_start is None or fresh.summary_turns + pending <= s.agent_history_turn_limit:
+                return None
+            rows = await repo.oldest_messages_after(session_id, through, tail_start, batch)
+            if model is None:
+                model = self._model_from(await repo.recent_messages(session_id, batch))
+        history = ConversationHistory(summary=fresh.history_summary, summarized_turns=fresh.summary_turns,
+                                      turns=group_turns(rows), summary_through_id=through)
+        plan = roll_plan(history, pending_turns=pending, limit=s.agent_history_turn_limit, keep=keep,
+                         more=len(rows) >= batch)
+        if plan is None or model is None:
+            return None
+        first, last = history.summarized_turns + 1, plan.new_turn_count
+        span = f"turn {last}" if first == last else f"turns {first}-{last}"
+        label = f"{span} folded into the summary; last {pending - len(plan.fold)} kept verbatim"
+        try:
+            res = await summarize(self.llm, model, purpose="summarize_history", system=HISTORY_SYSTEM,
+                                  previous=history.summary, body=transcript(plan.fold),
+                                  max_tokens=s.agent_summary_max_tokens)
+        except SummaryError as exc:
+            await r.recorder.step(E.StepType.DECISION, "history_summary_failed", E.StepStatus.ERROR,
+                                  summary=f"{exc}: summary not updated; the next message falls back to truncation",
+                                  data={"model": model.id})
+            await self.decision_log.write_note(r.run.run_id, r.run.started_at, "history summary failed (post-run)",
+                                               f"{exc}. The next message keeps the last turns verbatim and "
+                                               "truncates older ones; the next roll resumes from the oldest "
+                                               "unsummarized turn.")
+            return None
+        async with self.sf() as db, db.begin():
+            repo = AgentRepository(db)
+            saved = await repo.save_history_summary(
+                session_id, expected_through=through, summary=res.text,
+                through_id=plan.through_id, turns=plan.new_turn_count)
+            await repo.add_run_usage(r.run.run_id, input_tokens=res.usage.input_tokens + res.usage.cache_read_tokens,
+                                     output_tokens=res.usage.output_tokens, cost_usd=model.cost_usd(res.usage))
+        await r.recorder.step(E.StepType.DECISION, "history_summary_rolled",
+                              E.StepStatus.SUCCESS if saved else E.StepStatus.SKIPPED,
+                              summary=label if saved else "another writer updated the summary first; kept theirs",
+                              data={"model": model.id, "summary_turns": plan.new_turn_count,
+                                    "summary_tokens_est": len(res.text) // 3, "usage": res.usage.__dict__},
+                              duration_ms=res.duration_ms)
+        if not saved:
+            return None
+        await self.decision_log.write_note(r.run.run_id, r.run.started_at, "history summary rolled (post-run)",
+                                           f"{label} (model {model.id}, {res.duration_ms} ms).")
+        return model
 
     # ------------------------------------------------------------------------------ confirm -
     async def confirm(self, principal: Principal, session_id: str, action_id: uuid.UUID) -> ChatResponse:

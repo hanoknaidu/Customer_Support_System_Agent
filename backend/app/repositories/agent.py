@@ -94,12 +94,37 @@ class AgentRepository(Repository):
 
     async def messages_after(self, session_id: str, through_id: uuid.UUID | None, limit: int) -> list[AgentMessage]:
         """The latest ``limit`` messages not yet covered by the session's history summary, oldest first."""
-        stmt = sa.select(AgentMessage).where(AgentMessage.session_id == session_id)
-        if through_id is not None:
-            cutoff = sa.select(AgentMessage.created_at).where(AgentMessage.message_id == through_id).scalar_subquery()
-            stmt = stmt.where(AgentMessage.created_at > cutoff)
+        stmt = self._after_cursor(sa.select(AgentMessage).where(AgentMessage.session_id == session_id), through_id)
         stmt = stmt.order_by(AgentMessage.created_at.desc(), AgentMessage.message_id.desc()).limit(limit)
         return list(reversed((await self.session.scalars(stmt)).all()))
+
+    def _after_cursor(self, stmt: sa.Select, through_id: uuid.UUID | None) -> sa.Select:
+        if through_id is None:
+            return stmt
+        cutoff = sa.select(AgentMessage.created_at).where(AgentMessage.message_id == through_id).scalar_subquery()
+        return stmt.where(AgentMessage.created_at > cutoff)
+
+    async def unsummarized_turns(self, session_id: str, through_id: uuid.UUID | None,
+                                 keep: int) -> tuple[int, datetime | None]:
+        """Customer messages (turns) after the summary cursor, and when the last ``keep`` of them began.
+
+        The second value bounds what a roll may fold: everything before it is foldable, the rest stays verbatim.
+        It is None when there are no more than ``keep`` unsummarized turns.
+        """
+        users = self._after_cursor(sa.select(AgentMessage.created_at).where(
+            AgentMessage.session_id == session_id, AgentMessage.role == E.ChatRole.USER), through_id)
+        count = await self.session.scalar(sa.select(sa.func.count()).select_from(users.subquery()))
+        tail_start = await self.session.scalar(
+            users.order_by(AgentMessage.created_at.desc(), AgentMessage.message_id.desc()).offset(keep - 1).limit(1))
+        return int(count or 0), (tail_start if (count or 0) > keep else None)
+
+    async def oldest_messages_after(self, session_id: str, through_id: uuid.UUID | None, before: datetime,
+                                    limit: int) -> list[AgentMessage]:
+        """The first ``limit`` messages after the summary cursor and before ``before``, oldest first."""
+        stmt = self._after_cursor(sa.select(AgentMessage).where(
+            AgentMessage.session_id == session_id, AgentMessage.created_at < before), through_id)
+        stmt = stmt.order_by(AgentMessage.created_at, AgentMessage.message_id).limit(limit)
+        return list((await self.session.scalars(stmt)).all())
 
     async def save_history_summary(self, session_id: str, *, expected_through: uuid.UUID | None, summary: str,
                                    through_id: uuid.UUID, turns: int) -> bool:
